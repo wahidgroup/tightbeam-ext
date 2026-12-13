@@ -4,6 +4,12 @@ import:
   - ./ws/node_modules/@wahidgroup/lint-rules/cspell.base.json
 words:
   - tightbeam
+  - kekri
+  - ktri
+  - pwri
+  - kemct
+  - decorrelated
+  - nonrepudiable
   - alpn
   - bidi
   - svid
