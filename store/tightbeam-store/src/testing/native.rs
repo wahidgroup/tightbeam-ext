@@ -418,6 +418,11 @@ enum RowsError {
 	/// The native port reads no range.
 	#[error("the native port reads no range")]
 	Range,
+
+	/// A get answered bytes at a key that are not the frame the check wrote
+	/// there.
+	#[error("the bytes at {0} are not the frame the check wrote")]
+	Unwritten(Key),
 }
 
 /// The body of a frame of the check: the value of a KV clause.
@@ -525,23 +530,25 @@ impl RowsTxn {
 		Row::new(table, &frame).map_err(DriverError::failed)
 	}
 
-	/// The value of the KV clause that `stored` holds at `key`: the body of the
-	/// frame, when the bytes are exactly the frame the check wrote for that
-	/// body, or else the bytes as they are, which no value of the check
-	/// matches.
-	fn payload(key: Option<&Key>, stored: Stored) -> Stored {
+	/// The value of the KV clause that `stored` holds at `key`: the body of
+	/// the frame the check wrote there. A row past the keys stays as it is,
+	/// for the clause that counts the answers.
+	///
+	/// # Errors
+	///
+	/// - [`DriverError::Failed`] -- the bytes are not the frame the check wrote at `key`.
+	fn payload(key: Option<&Key>, stored: Stored) -> Result<Stored, DriverError> {
+		let Some(key) = key else {
+			return Ok(stored);
+		};
+
 		let frame = Frame::from_der(stored.bytes()).ok();
 		let body = frame.and_then(|frame| Payload::from_der(frame.message()).ok());
 		let value = body.map(|body| KvValue::new(body.0.into_bytes()));
-		let written = key.zip(value).and_then(|(key, value)| {
-			let row = Self::row(key, &value).ok()?;
-			(row.bytes() == stored.bytes()).then_some(value)
-		});
+		let written = value.filter(|value| Self::row(key, value).is_ok_and(|row| row.bytes() == stored.bytes()));
 
-		match written {
-			Some(value) => Stored::new(value.as_bytes(), stored.revision().clone()),
-			None => stored,
-		}
+		let value = written.ok_or_else(|| DriverError::failed(RowsError::Unwritten(key.clone())))?;
+		Ok(Stored::new(value.as_bytes(), stored.revision().clone()))
 	}
 }
 
@@ -553,8 +560,9 @@ impl OrderedKvTxn for RowsTxn {
 			let read = rows
 				.into_iter()
 				.enumerate()
-				.map(|(index, row)| row.map(|stored| Self::payload(keys.get(index), stored)));
-			Ok((Self::boxed(txn), read.collect()))
+				.map(|(index, row)| row.map(|stored| Self::payload(keys.get(index), stored)).transpose());
+			let read = read.collect::<Result<Vec<_>, _>>()?;
+			Ok((Self::boxed(txn), read))
 		})
 	}
 
@@ -613,5 +621,59 @@ impl OrderedKvTxn for RowsTxn {
 
 	fn rollback(self: Box<Self>) -> DriverFuture<'static, ()> {
 		self.txn.rollback()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::driver::Revision;
+
+	/// The key `sort` in the first table of the check.
+	fn key(sort: &[u8]) -> Key {
+		Key::new(Partition::of(TABLES[0]), sort).expect("the test key builds")
+	}
+
+	/// `bytes` as a backend stores them.
+	fn stored(bytes: &[u8]) -> Stored {
+		Stored::new(bytes, Revision::new([1]))
+	}
+
+	/// The bytes of the frame that the check writes at `key` for `body`.
+	fn written(key: &Key, body: &[u8]) -> Vec<u8> {
+		let row = RowsTxn::row(key, &KvValue::new(body)).expect("the test row builds");
+		row.bytes().to_vec()
+	}
+
+	#[test]
+	fn the_frame_written_reads_as_its_body() -> Result<(), DriverError> {
+		let north = key(b"north");
+		let read = RowsTxn::payload(Some(&north), stored(&written(&north, b"body")))?;
+		assert_eq!(read, stored(b"body"));
+		Ok(())
+	}
+
+	#[test]
+	fn a_row_past_the_keys_stays_as_it_is() -> Result<(), DriverError> {
+		assert_eq!(RowsTxn::payload(None, stored(b"body"))?, stored(b"body"));
+		Ok(())
+	}
+
+	tightbeam::tb_cases! {
+		fn bytes_other_than_the_frame_written_are_refused(bytes: Vec<u8>) {
+			let north = key(b"north");
+			let read = RowsTxn::payload(Some(&north), stored(&bytes));
+			let refused = matches!(
+				read,
+				Err(DriverError::Failed(ref source))
+					if matches!(source.downcast_ref(), Some(RowsError::Unwritten(at)) if *at == north)
+			);
+			assert!(refused);
+		}
+		cases {
+			the_body_alone => b"body".to_vec(),
+			no_der => vec![0x00, 0x01],
+			the_frame_of_another_key => written(&key(b"south"), b"body"),
+		}
 	}
 }
