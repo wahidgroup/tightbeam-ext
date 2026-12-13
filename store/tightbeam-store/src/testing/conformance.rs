@@ -2140,11 +2140,15 @@ mod tests {
 	use tokio::time::{pause, sleep};
 
 	use super::*;
-	use crate::driver::{Driver, DriverFuture, DriverTxn, Prepared};
+	use crate::driver::{Driver, DriverFuture, DriverTxn, Prepared, Row, RowTxnFuture};
+	use crate::error::StoreError;
 	use crate::indexed::{Indexed, IndexedError};
 	use crate::memory::{MemoryDriver, MemoryKv};
+	use crate::row_key::RowKey;
 	use crate::schema::Schema;
 	use crate::scope::Scope;
+	use crate::store::Store;
+	use crate::test_support::{Colony, Leaf};
 	use crate::testing::{DriverBreach, DriverClause, DriverConformance};
 
 	/// The longest sort key that a [`Fault::ShortKeys`] driver takes.
@@ -3141,29 +3145,43 @@ mod tests {
 		ForeignPrepare,
 		/// `Ready` the first time, and `Foreign` after.
 		ForgetsRecord,
+		/// As the memory driver, but each get answers one row fewer than it
+		/// takes keys.
+		ShortGet,
+		/// As the memory driver, but each remove answers `Stale`.
+		StaleRemove,
+		/// As the memory driver, but the first begin answers
+		/// [`DriverError::Aborted`].
+		AbortsFirstBegin,
 	}
 
-	/// A memory driver whose prepare answers as its [`Skew`] says.
+	/// A memory driver that answers as its [`Skew`] says.
 	struct Askew {
 		skew: Skew,
 		inner: MemoryDriver,
 		/// Whether a prepare answered.
 		prepared: AtomicBool,
+		/// Whether a begin answered.
+		begun: AtomicBool,
 	}
 
 	impl Askew {
 		/// A fresh memory driver with `skew`.
 		fn new(skew: Skew) -> Self {
-			Self { skew, inner: MemoryDriver::default(), prepared: AtomicBool::new(false) }
+			let (prepared, begun) = (AtomicBool::new(false), AtomicBool::new(false));
+			Self { skew, inner: MemoryDriver::default(), prepared, begun }
 		}
 	}
 
 	impl Driver for Askew {
-		fn prepare<'a>(&'a self, _schema: &'a Schema, _tables: &'a [FrameType]) -> DriverFuture<'a, Prepared> {
+		fn prepare<'a>(&'a self, schema: &'a Schema, tables: &'a [FrameType]) -> DriverFuture<'a, Prepared> {
 			let again = self.prepared.swap(true, Ordering::SeqCst);
 			let skew = self.skew;
 			Box::pin(async move {
 				match (skew, again) {
+					(Skew::ShortGet | Skew::StaleRemove | Skew::AbortsFirstBegin, _) => {
+						self.inner.prepare(schema, tables).await
+					}
 					(Skew::BlindPrepare, _) | (Skew::ForgetsRecord, false) => Ok(Prepared::Ready),
 					(Skew::ForeignPrepare, _) | (Skew::ForgetsRecord, true) => {
 						Ok(Prepared::foreign("a foreign backend"))
@@ -3173,11 +3191,96 @@ mod tests {
 		}
 
 		fn begin(&self) -> DriverFuture<'_, Box<dyn DriverTxn>> {
-			self.inner.begin()
+			let again = self.begun.swap(true, Ordering::SeqCst);
+			let skew = self.skew;
+			Box::pin(async move {
+				let txn = self.inner.begin().await?;
+				match (skew, again) {
+					(Skew::AbortsFirstBegin, false) => Err(DriverError::aborted("a first begin that lost a race")),
+					(Skew::ShortGet | Skew::StaleRemove, _) => Ok(Skewed::boxed(skew, txn)),
+					_ => Ok(txn),
+				}
+			})
 		}
 
 		fn scope(&self) -> Scope {
 			self.inner.scope()
+		}
+	}
+
+	/// A transaction of the memory driver whose gets or removes answer as
+	/// its [`Skew`] says.
+	struct Skewed {
+		skew: Skew,
+		inner: Box<dyn DriverTxn>,
+	}
+
+	impl Skewed {
+		/// The transaction `inner` under `skew`, for the next call.
+		fn boxed(skew: Skew, inner: Box<dyn DriverTxn>) -> Box<dyn DriverTxn> {
+			Box::new(Self { skew, inner })
+		}
+	}
+
+	impl DriverTxn for Skewed {
+		fn get<'a>(self: Box<Self>, keys: &'a [RowKey]) -> RowTxnFuture<'a, Vec<Option<Stored>>> {
+			Box::pin(async move {
+				let (inner, mut stored) = self.inner.get(keys).await?;
+				if matches!(self.skew, Skew::ShortGet) {
+					stored.pop();
+				}
+
+				Ok((Self::boxed(self.skew, inner), stored))
+			})
+		}
+
+		fn insert<'a>(self: Box<Self>, row: &'a Row) -> RowTxnFuture<'a, InsertOutcome> {
+			Box::pin(async move {
+				let (inner, inserted) = self.inner.insert(row).await?;
+				Ok((Self::boxed(self.skew, inner), inserted))
+			})
+		}
+
+		fn swap<'a>(self: Box<Self>, row: &'a Row, expected: &'a Revision) -> RowTxnFuture<'a, SwapOutcome> {
+			Box::pin(async move {
+				let (inner, swapped) = self.inner.swap(row, expected).await?;
+				Ok((Self::boxed(self.skew, inner), swapped))
+			})
+		}
+
+		fn remove<'a>(
+			self: Box<Self>,
+			key: &'a RowKey,
+			expected: Option<&'a Revision>,
+		) -> RowTxnFuture<'a, RemoveOutcome> {
+			Box::pin(async move {
+				let (inner, removed) = self.inner.remove(key, expected).await?;
+				let removed = match self.skew {
+					Skew::StaleRemove => RemoveOutcome::Stale,
+					_ => removed,
+				};
+
+				Ok((Self::boxed(self.skew, inner), removed))
+			})
+		}
+
+		fn confirm<'a>(
+			self: Box<Self>,
+			key: &'a RowKey,
+			expected: Option<&'a Revision>,
+		) -> RowTxnFuture<'a, ConfirmOutcome> {
+			Box::pin(async move {
+				let (inner, confirmed) = self.inner.confirm(key, expected).await?;
+				Ok((Self::boxed(self.skew, inner), confirmed))
+			})
+		}
+
+		fn commit(self: Box<Self>) -> DriverFuture<'static, CommitOutcome<RowKey>> {
+			self.inner.commit()
+		}
+
+		fn rollback(self: Box<Self>) -> DriverFuture<'static, ()> {
+			self.inner.rollback()
 		}
 	}
 
@@ -3195,6 +3298,7 @@ mod tests {
 		let checked = DriverConformance::new(move || async move { Ok(Askew::new(skew)) })
 			.check()
 			.await;
+
 		checked.err().as_ref().map(at) == Some((clause, step))
 	}
 
@@ -3224,6 +3328,53 @@ mod tests {
 		a_forgotten_record_breaks_prepares => (ForgetsRecord, Prepares, "a second prepare of the tables"),
 	}
 
+	// The store refuses a native get that answers one row fewer than it took
+	// keys with `Batch`, so an absent answer never reads as an absent row.
+	tb_scenario! {
+		name: a_short_native_get_is_refused_with_batch,
+		spec: FaultyDriverSpec,
+		environment Bare {
+			exec: |SetupEnv { trace, .. }| async move {
+				let store: Store<Colony> = Store::from(Askew::new(Skew::ShortGet));
+				let mut txn = store.begin().await.map_err(io::Error::other)?;
+				let read = txn.repository::<Leaf>().get(Leaf::north(b"north").id).await;
+				trace.event_with(REFUSED, &[], matches!(read, Err(StoreError::Batch { asked: 1, answered: 0 })))?;
+				Ok(())
+			}
+		}
+	}
+
+	// A begin that the backend aborts runs the work again, which commits.
+	tb_scenario! {
+		name: an_aborted_begin_retries,
+		spec: FaultyDriverSpec,
+		environment Bare {
+			exec: |SetupEnv { trace, .. }| async move {
+				let store: Store<Colony> = Store::from(Askew::new(Skew::AbortsFirstBegin));
+				let leaf = &Leaf::north(b"north");
+				let put = store.retry(|txn| Box::pin(async move { txn.repository::<Leaf>().put(leaf).await })).await;
+				trace.event_with(REFUSED, &[], put.is_ok())?;
+				Ok(())
+			}
+		}
+	}
+
+	// The store answers a remove that the backend calls stale with
+	// `Conflict`, and never reads it as removed.
+	tb_scenario! {
+		name: a_stale_native_remove_conflicts,
+		spec: FaultyDriverSpec,
+		environment Bare {
+			exec: |SetupEnv { trace, .. }| async move {
+				let store: Store<Colony> = Store::from(Askew::new(Skew::StaleRemove));
+				let mut txn = store.begin().await.map_err(io::Error::other)?;
+				let removed = txn.repository::<Leaf>().remove(Leaf::north(b"north").id).await;
+				trace.event_with(REFUSED, &[], matches!(removed, Err(StoreError::Conflict(_))))?;
+				Ok(())
+			}
+		}
+	}
+
 	// `Indexed` refuses a get of its backend that answers one value fewer
 	// than it took keys, before the native port answers.
 	tb_scenario! {
@@ -3238,6 +3389,7 @@ mod tests {
 					Err(Breach::Failed { clause: DriverClause::GetsBatch, error: DriverError::Failed(ref source), .. })
 						if matches!(source.downcast_ref(), Some(IndexedError::Batch { asked: 3, answered: 2 }))
 				);
+
 				trace.event_with(REFUSED, &[], refused)?;
 				Ok(())
 			}

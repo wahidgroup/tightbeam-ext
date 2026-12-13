@@ -70,6 +70,28 @@ extension_dependencies() {
 		'
 }
 
+# Every other extension that an npm package of extension $1 links through a
+# `file:` dependency, one per line.
+extension_npm_dependencies() {
+	local manifest link target
+	git -C "$REPO_ROOT" ls-files -- "$1" \
+		| awk '/(^|\/)package\.json$/' \
+		| while IFS= read -r manifest; do
+			jq -r '
+				.dependencies, .devDependencies, .optionalDependencies, .peerDependencies
+				| select(. != null) | to_entries[] | .value
+				| select(startswith("file:")) | ltrimstr("file:")
+			' "$REPO_ROOT/$manifest" \
+				| while IFS= read -r link; do
+					target="$(cd "$REPO_ROOT/$(dirname "$manifest")/$link" 2>/dev/null && pwd)" || continue
+					target="${target#"$REPO_ROOT"/}"
+					printf '%s\n' "${target%%/*}"
+				done
+		done \
+		| awk -v ext="$1" '$0 != ext' \
+		| sort -u
+}
+
 # Fail unless a release of extension $1 at version $2 moves it forward, and
 # print that version. On a terminal an absent version is asked for in the
 # words of scripts/release.sh. `make release` runs this check before

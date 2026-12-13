@@ -47,6 +47,41 @@ assert_eq!(key.urn().to_string(), "urn:tightbeam:store:colony-leaf:6c6561662d343
 # Ok::<(), StoreError>(())
 ```
 
+## Store a value
+
+A `Store` of a catalog opens transactions on a driver, and each transaction reads and writes a type through its `Repository`.
+
+```rust
+# use der::Sequence;
+# use tightbeam::Beamable;
+# use tightbeam_store::{Catalog, RowId, Storable};
+# #[derive(Beamable, Sequence, Storable, Clone, Debug, PartialEq)]
+# #[storable(frame_type = "colony-leaf")]
+# pub struct HiveLeaf {
+# 	#[storable(id)]
+# 	pub id: RowId,
+# 	pub colony: String,
+# }
+# #[derive(Catalog)]
+# #[catalog(HiveLeaf)]
+# pub struct Colony;
+use tightbeam_store::{MemoryDriver, Store, StoreError};
+
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() -> Result<(), StoreError> {
+let store: Store<Colony> = Store::from(MemoryDriver::default());
+let leaf = HiveLeaf { id: RowId::from(*b"leaf-42"), colony: String::from("north") };
+
+let mut txn = store.begin().await?;
+txn.repository::<HiveLeaf>().put(&leaf).await?;
+txn.commit().await?;
+
+let mut txn = store.begin().await?;
+assert_eq!(txn.repository::<HiveLeaf>().get(&leaf.id).await?, Some(leaf));
+# Ok(())
+# }
+```
+
 Implementation: [docs/store.md](https://github.com/wahidgroup/tightbeam-ext/blob/master/docs/store.md).
 
 ## License

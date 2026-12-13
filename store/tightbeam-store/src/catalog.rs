@@ -231,6 +231,11 @@ impl Tables {
 
 		false
 	}
+
+	/// The frame type of each table, in the order of the list.
+	pub(crate) fn frame_types(&self) -> impl Iterator<Item = FrameType> {
+		self.entries.iter().map(|(frame_type, _)| *frame_type)
+	}
 }
 
 #[cfg(test)]
@@ -256,6 +261,12 @@ mod tests {
 			prefix_of_a_listed_table => (&[(LEAF, OWNER)], FrameType::from_static("colony"), false),
 			empty => (&[], LEAF, false),
 		}
+	}
+
+	#[test]
+	fn tables_list_their_frame_types_in_order() {
+		let listed: Vec<FrameType> = Tables::new(&[(SEED, OWNER), (LEAF, OWNER)]).frame_types().collect();
+		assert_eq!(listed, [SEED, LEAF]);
 	}
 
 	tightbeam::tb_cases! {

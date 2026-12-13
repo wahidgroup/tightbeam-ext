@@ -1,31 +1,24 @@
 //! The metadata of a stored frame that a driver indexes: [docs/store.md](https://github.com/wahidgroup/tightbeam-ext/blob/master/docs/store.md#the-metadata-schema).
 
 use core::fmt;
+use std::collections::BTreeSet;
 
-use tightbeam::cms::enveloped_data::{KekIdentifier, KeyAgreeRecipientIdentifier, RecipientIdentifier};
+use tightbeam::asn1::KemRecipientInfo;
+use tightbeam::cms::enveloped_data::{KekIdentifier, KeyAgreeRecipientIdentifier, RecipientIdentifier, RecipientInfo};
 use tightbeam::crypto::hash::{Digest, Sha3_256};
-use tightbeam::der::Encode;
+use tightbeam::der::{Decode, Encode};
+use tightbeam::oids::ORI_KEM;
+use tightbeam::utils::digest;
+use tightbeam::{Frame, TightBeamError};
 
-// The contract suite builds the rows of this release.
-#[cfg(any(test, feature = "testing"))]
-use {
-	crate::error::StoreError,
-	crate::row_key::RowKey,
-	std::collections::BTreeSet,
-	tightbeam::asn1::KemRecipientInfo,
-	tightbeam::cms::enveloped_data::RecipientInfo,
-	tightbeam::der::Decode,
-	tightbeam::oids::ORI_KEM,
-	tightbeam::utils::digest,
-	tightbeam::{Frame, TightBeamError},
-};
+use crate::error::StoreError;
+use crate::row_key::RowKey;
 
 /// The longest value of a bytes field other than `row_id`, in bytes.
 pub(crate) const MAX_BYTES: usize = 100;
 
 /// The most recipients of one frame: the most `RecipientInfo` values that
 /// tightbeam admits in one seal.
-#[cfg(any(test, feature = "testing"))]
 const MAX_RECIPIENTS: usize = 32;
 
 /// The revision of how the core derives each value from a frame: SHA3-256
@@ -330,7 +323,6 @@ impl RecipientKey {
 	}
 }
 
-#[cfg(any(test, feature = "testing"))]
 impl RecipientKey {
 	/// The keys of `info`: none for a `pwri` or a foreign `ori`, one each for
 	/// the recipients of a `kari`.
@@ -399,7 +391,6 @@ impl Projection {
 	}
 }
 
-#[cfg(any(test, feature = "testing"))]
 impl Projection {
 	/// The projection of `frame` at `key`, and the DER of the frame.
 	///
@@ -713,6 +704,7 @@ mod tests {
 			wrap: algorithm(),
 			encrypted_key: octets(b"wrapped"),
 		};
+
 		let ori_value = Any::encode_from(&kem).expect("a KEM recipient info encodes");
 		RecipientInfo::Ori(OtherRecipientInfo { ori_type: ORI_KEM, ori_value })
 	}

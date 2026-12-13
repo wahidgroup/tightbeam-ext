@@ -1,16 +1,12 @@
 #!/usr/bin/env sh
 set -e
 
-# Make reads no stdin, because stdin holds the ref list that the loop below reads.
-if ! make lint </dev/null; then
-	echo "ERROR: make lint failed; push aborted."
-	exit 1
-fi
-
 remote="$1"
 z40=0000000000000000000000000000000000000000
 
-# Every pushed commit needs a valid signature, except the history the remote holds.
+# Stdin holds the ref list. Both checks below read it, so it is read once here.
+refs=$(cat)
+
 remote_head=$(git ls-remote "$remote" HEAD 2>/dev/null | awk 'NR == 1 { print $1 }')
 if [ -z "$remote_head" ]; then
 	echo "ERROR: Could not query $remote for its default branch tip (network or auth error)."
@@ -23,8 +19,11 @@ if ! git cat-file -e "${remote_head}^{commit}" 2>/dev/null; then
 	exit 1
 fi
 
+# Every pushed commit needs a valid signature, except the history the remote
+# holds. The paths that those commits change scope the lint.
+paths=""
 while read -r _ local_oid _ remote_oid; do
-	if [ "$local_oid" = "$z40" ]; then
+	if [ -z "$local_oid" ] || [ "$local_oid" = "$z40" ]; then
 		continue
 	fi
 
@@ -34,11 +33,39 @@ while read -r _ local_oid _ remote_oid; do
 	fi
 
 	# shellcheck disable=SC2086 # Each word of $exclude is one oid for --not.
-	for commit in $(git rev-list "$local_oid" --not $exclude); do
+	if ! commits=$(git rev-list "$local_oid" --not $exclude); then
+		echo "ERROR: Could not list the commits that $local_oid adds to $remote."
+		echo "       Run: git fetch $remote"
+		exit 1
+	fi
+
+	for commit in $commits; do
 		if ! git verify-commit "$commit" 2>/dev/null; then
 			echo "ERROR: Commit $commit has an invalid or missing signature."
 			echo "       All commits must have a valid signature before pushing."
 			exit 1
 		fi
 	done
-done
+
+	# shellcheck disable=SC2086 # Each word of $exclude is one oid for --not.
+	paths="$paths
+$(git log -m --format= --name-only "$local_oid" --not $exclude)"
+done <<EOF
+$refs
+EOF
+
+# Lint the projects that the pushed paths can break. No project name lints
+# every project.
+if ! scope=$(printf '%s\n' "$paths" | ./scripts/lint-scope.sh); then
+	echo "WARNING: Could not scope the lint to the pushed paths, so every project is linted."
+	scope=""
+fi
+
+# shellcheck disable=SC2086 # Each word of $scope is one project.
+set -- lint $scope
+
+echo "Running make $*..."
+if ! make "$@" </dev/null; then
+	echo "ERROR: make $* failed; push aborted."
+	exit 1
+fi
