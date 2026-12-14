@@ -70,19 +70,19 @@ impl Claim {
 	}
 
 	/// Move the claim of the table among `claims` to this claim, from any
-	/// owner under either mark, or write nothing when the backend holds this
-	/// claim.
+	/// owner under either mark, or hold the commit to this claim when the
+	/// backend holds it, as [`stake`](Self::stake) does.
 	///
 	/// # Errors
 	///
 	/// - [`StoreError::Conflict`] -- a competing claim moved the claim of the table first.
-	/// - The errors of the read and the write of a row.
+	/// - The errors of the read, the write, and the confirmation of a row.
 	pub(crate) async fn retake(&self, claims: &mut Repository<'_, TableClaim>) -> Result<(), StoreError> {
 		let guard = claims.load_for_update(self.row_id()).await?;
 		let held = guard.current().map(Record::message).transpose()?;
 		let row = self.row();
 		if held.as_ref() == Some(&row) {
-			return Ok(());
+			return claims.confirm(guard).await;
 		}
 
 		claims.swap(guard, &row).await?;
@@ -319,6 +319,42 @@ mod tests {
 		Ok(matches!(conflicted, Err(StoreError::Conflict(_))) && matches!(refused, Err(StoreError::Claimed { .. })))
 	}
 
+	tb_assert_spec! {
+		pub RetakenSpec,
+		V(1,0,0): {
+			mode: Accept,
+			assertions: [
+				(HELD, exactly!(1), equals!(true)),
+				(CLAIMED, exactly!(3))
+			]
+		}
+	}
+
+	/// A reclaim that finds its own claim holds its commit to that claim, so
+	/// a competing reclaim that commits between them conflicts it, and its
+	/// next attempt moves the claim back.
+	async fn retaken(trace: &TraceCollector) -> Result<bool, StoreError> {
+		let (driver, prepared) = prepared().await?;
+		let mut first = claiming(&driver, prepared, trace).await?;
+		LEDGER.stake(&mut first.claims()).await?;
+		first.commit().await?;
+
+		let mut keeping = claiming(&driver, prepared, trace).await?;
+		let mut moving = claiming(&driver, prepared, trace).await?;
+		LEDGER.retake(&mut keeping.claims()).await?;
+		RENAMED.retake(&mut moving.claims()).await?;
+		moving.commit().await?;
+
+		let conflicted = keeping.commit().await;
+		let mut again = claiming(&driver, prepared, trace).await?;
+		LEDGER.retake(&mut again.claims()).await?;
+		again.commit().await?;
+
+		let mut check = claiming(&driver, prepared, trace).await?;
+		let held = LEDGER.stake(&mut check.claims()).await;
+		Ok(matches!(conflicted, Err(StoreError::Conflict(_))) && held.is_ok())
+	}
+
 	/// A scenario per body, whose spec grades whether its expectation held.
 	macro_rules! scenarios {
 		($($name:ident => ($body:ident, $spec:ident)),+ $(,)?) => {
@@ -341,5 +377,6 @@ mod tests {
 	scenarios! {
 		of_two_claims_at_once_the_later_is_refused => (raced, RaceSpec),
 		a_reclaim_before_the_commit_of_a_claim_refuses_it => (moved, MovedSpec),
+		a_reclaim_before_the_commit_of_a_reclaim_conflicts_it => (retaken, RetakenSpec),
 	}
 }

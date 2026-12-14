@@ -198,7 +198,8 @@ impl<C: Catalog> Store<C> {
 	/// Move the claim of the table of `T` to `T`, from whichever owner holds
 	/// it under either admitted mark, after a rename of the crate or type of
 	/// `T`, or after `T` gains or drops the mark. A claim that is already
-	/// that of `T` stays as it is.
+	/// that of `T` stays as it is, and holds the commit, so a competing
+	/// reclaim that moves it first conflicts this one, which then runs again.
 	///
 	/// - It moves the claim from any owner and either mark, so ship the call
 	///   with the change, in the new version alone: on
