@@ -1,6 +1,5 @@
 //! One unit of work against a store: [docs/store.md](https://github.com/wahidgroup/tightbeam-ext/blob/master/docs/store.md#transactions).
 
-use core::marker::PhantomData;
 use core::mem;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
@@ -8,7 +7,9 @@ use std::sync::Arc;
 
 use tightbeam::clock::Clock;
 
+use crate::admission::NoAdmissions;
 use crate::catalog::{Catalog, Holds};
+use crate::claim::TableClaim;
 use crate::driver::{CommitOutcome, ConfirmOutcome, DriverTxn, Revision, Row, RowTxnFuture};
 use crate::error::StoreError;
 use crate::events::{Audit, Gate, Report};
@@ -16,13 +17,12 @@ use crate::kv::Stored;
 use crate::repository::Repository;
 use crate::row_key::RowKey;
 use crate::storable::Storable;
-use crate::store::Store;
 
 /// The id of the next transaction of this process.
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-/// One transaction of a [`Store`], which reads and writes the types of the
-/// catalog `C` through a [`Repository`] each.
+/// One transaction of a [`Store`](crate::Store), which reads and writes the
+/// types of the catalog `C` through a [`Repository`] each.
 ///
 /// - Every write is visible at once to the other calls of the transaction,
 ///   and to other transactions after [`commit`](Self::commit).
@@ -33,10 +33,10 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 /// - A drop discards every write, as [`rollback`](Self::rollback) does.
 ///
 /// It lives within the borrow `'s` of its store, so the work of
-/// [`Store::retry`] may borrow what outlives that borrow.
-pub struct Transaction<'s, C> {
+/// [`Store::retry`](crate::Store::retry) may borrow what outlives that borrow.
+pub struct Transaction<'s, C: Catalog> {
 	unit: Unit,
-	store: PhantomData<&'s Store<C>>,
+	admissions: &'s C::Admissions,
 }
 
 /// How an attempt of work ended.
@@ -48,10 +48,16 @@ pub(crate) enum Settled<R, E> {
 	Retry(E),
 }
 
-impl<C: Catalog> Transaction<'_, C> {
+impl<'s, C: Catalog> Transaction<'s, C> {
 	/// The transaction of the backend transaction `txn`, which orders the
-	/// frames it builds at `clock` and records its events on `audit`.
-	pub(crate) fn new(txn: Box<dyn DriverTxn>, clock: Arc<dyn Clock>, audit: Audit) -> Self {
+	/// frames it builds at `clock`, records the events of its purpose on
+	/// `audit`, and admits each write by `admissions`.
+	pub(crate) fn new(
+		txn: Box<dyn DriverTxn>,
+		clock: Arc<dyn Clock>,
+		audit: Audit,
+		admissions: &'s C::Admissions,
+	) -> Self {
 		let unit = Unit {
 			id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
 			state: State::Ready(txn),
@@ -62,7 +68,7 @@ impl<C: Catalog> Transaction<'_, C> {
 			audit,
 		};
 
-		Self { unit, store: PhantomData }
+		Self { unit, admissions }
 	}
 
 	/// The repository of the rows of `T` in this transaction.
@@ -70,14 +76,15 @@ impl<C: Catalog> Transaction<'_, C> {
 	where
 		C: Holds<T>,
 	{
-		const {
-			assert!(
-				C::TABLES.holds(T::FRAME_TYPE),
-				"the catalog does not hold the table of the type"
-			)
-		};
+		const { C::TABLES.claim_of::<T>() };
 
-		Repository::new(&mut self.unit)
+		Repository::new(&mut self.unit, self.admissions)
+	}
+
+	/// The repository of the claims of the tables of the store, which admits
+	/// every write.
+	pub(crate) fn claims(&mut self) -> Repository<'_, TableClaim> {
+		Repository::new(&mut self.unit, &NoAdmissions)
 	}
 
 	/// Make every write of this transaction visible together, or none.
@@ -222,8 +229,9 @@ impl Unit {
 		};
 
 		let committed = txn.commit().await?;
+		let mut written = self.writes.keys();
 		let report = match &committed {
-			CommitOutcome::Committed => Report::Committed,
+			CommitOutcome::Committed => Report::Committed(&mut written),
 			CommitOutcome::Conflicted(_) => Report::Conflicted,
 		};
 

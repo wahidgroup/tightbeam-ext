@@ -26,6 +26,8 @@ const MAX_WRITES: usize = 10_000;
 ///   answers [`DriverError::Failed`], which ends the transaction.
 /// - This process alone reaches the values, and they end with it, so the
 ///   scope is [`Scope::Process`].
+/// - A clone reaches the same values, as a second connection to one backend
+///   does.
 ///
 /// # Examples
 ///
@@ -35,7 +37,7 @@ const MAX_WRITES: usize = 10_000;
 /// let kv = MemoryKv::default();
 /// assert_eq!(kv.scope(), Scope::Process);
 /// ```
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct MemoryKv {
 	committed: Arc<Mutex<Committed>>,
 }
@@ -56,6 +58,9 @@ impl OrderedKv for MemoryKv {
 
 /// The native port over a [`MemoryKv`]: the real backend of local work and
 /// of tests, process-local and not durable.
+///
+/// A clone reaches the same rows, so two stores on two clones share one
+/// backend, as two programs on one database do.
 ///
 /// # Examples
 ///

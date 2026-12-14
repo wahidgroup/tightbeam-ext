@@ -11,7 +11,8 @@ use crate::row_id::RowId;
 ///
 /// `#[derive(Storable)]` writes the impl: `#[storable(frame_type = "...")]`
 /// on the type names the table, and `#[storable(id)]` marks the one
-/// [`RowId`] field.
+/// [`RowId`] field. `#[storable(admitted)]` on the type makes each store of
+/// it run an [`Admission`](crate::Admission) on each write.
 ///
 /// # Examples
 ///
@@ -124,6 +125,10 @@ pub trait Storable: Message {
 
 	/// The crate and type that own the table.
 	const OWNER: Owner;
+
+	/// Whether each store of this type runs an [`Admission`](crate::Admission)
+	/// on each write: [docs/store.md](https://github.com/wahidgroup/tightbeam-ext/blob/master/docs/store.md#admission).
+	const ADMITTED: bool = false;
 
 	/// The key of this value within its table.
 	fn row_id(&self) -> RowId;

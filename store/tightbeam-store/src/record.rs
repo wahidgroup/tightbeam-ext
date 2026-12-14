@@ -7,6 +7,7 @@ use tightbeam::clock::Clock;
 use tightbeam::urn::Urn;
 use tightbeam::Frame;
 
+use crate::admission::Admission;
 use crate::error::StoreError;
 use crate::kv::Stored;
 use crate::row_id::RowId;
@@ -87,6 +88,16 @@ impl<T: Storable> Record<T> {
 		}
 
 		Ok(message)
+	}
+
+	/// Run `admission` on the write of this record.
+	///
+	/// # Errors
+	///
+	/// - [`StoreError::Refused`] -- the admission refused the record.
+	pub(crate) fn admit(&self, admission: &dyn Admission<T>) -> Result<(), StoreError> {
+		let admitted = admission.admit(self);
+		admitted.map_err(|refusal| StoreError::Refused { urn: self.urn().clone(), refusal })
 	}
 }
 
