@@ -182,7 +182,7 @@ A `Store<C>` holds the types of the catalog `C` on one driver. A `Transaction` r
 - A guard is spent once, in the transaction that read it, on a write of its own row. Any other use answers `ForeignGuard`.
 - A confirm of a row this transaction wrote holds when the guard read the row after the last write, or holds what the first write replaced.
 - A transaction reads its own writes. Other transactions see them after `commit`, all together or none.
-- A call that the backend fails, or that its caller drops, poisons the transaction, and each later call answers `Poisoned`. A refusal such as `Exists`, `Conflict`, or `ForeignGuard` leaves it usable.
+- A call that the backend fails, or that its caller drops, poisons the transaction. Each later call answers `Poisoned` before it does anything, so a poisoned transaction answers no `Conflict` that would run the work again. A refusal such as `Exists`, `Conflict`, or `ForeignGuard` leaves it usable.
 - A drop discards every write, as `rollback` does. `finish(answer)` commits an `Ok` and rolls back an `Err`.
 - The first `begin` of a store prepares the tables of its catalog. A backend of another schema version answers `Layout`.
 - The store refuses a get that answers another count of rows than keys with `Batch`, and bytes that are no frame of the row with `Corrupt`.

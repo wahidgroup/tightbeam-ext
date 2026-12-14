@@ -11,7 +11,7 @@ use tightbeam::clock::Clock;
 use crate::catalog::{Catalog, Holds};
 use crate::driver::{CommitOutcome, ConfirmOutcome, DriverTxn, Revision, Row, RowTxnFuture};
 use crate::error::StoreError;
-use crate::events::{Audit, Event};
+use crate::events::{Audit, Gate, Report};
 use crate::kv::Stored;
 use crate::repository::Repository;
 use crate::row_key::RowKey;
@@ -28,8 +28,8 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 ///   and to other transactions after [`commit`](Self::commit).
 /// - A call that fails with a [`StoreError::Driver`], or one that its caller
 ///   drops, poisons the transaction: each later call answers
-///   [`StoreError::Poisoned`]. A refusal such as [`StoreError::Exists`]
-///   leaves it usable.
+///   [`StoreError::Poisoned`] before it does anything. A refusal such as
+///   [`StoreError::Exists`] leaves it usable.
 /// - A drop discards every write, as [`rollback`](Self::rollback) does.
 ///
 /// It lives within the borrow `'s` of its store, so the work of
@@ -138,7 +138,8 @@ impl<C: Catalog> Transaction<'_, C> {
 	}
 }
 
-/// The state of a transaction that its repositories borrow.
+/// The state of a transaction that its repositories borrow. Only a [`Live`]
+/// call reads or writes rows.
 pub(crate) struct Unit {
 	id: u64,
 	state: State,
@@ -153,7 +154,7 @@ pub(crate) struct Unit {
 enum State {
 	/// Between calls.
 	Ready(Box<dyn DriverTxn>),
-	/// After a failed call, or during one. A dropped call leaves this state.
+	/// During a call, and for good after a failed or dropped one.
 	Poisoned,
 }
 
@@ -196,19 +197,86 @@ impl Write {
 }
 
 impl Unit {
-	/// The id of this transaction.
+	/// One call on this transaction, which holds the backend transaction
+	/// until it drops.
+	///
+	/// # Errors
+	///
+	/// - [`StoreError::Poisoned`] -- an earlier call failed or was dropped.
+	pub(crate) fn live(&mut self) -> Result<Live<'_>, StoreError> {
+		let State::Ready(txn) = mem::replace(&mut self.state, State::Poisoned) else {
+			return Err(StoreError::Poisoned);
+		};
+
+		Ok(Live { unit: self, txn: Some(txn) })
+	}
+
+	/// Make every write visible together, or none.
+	///
+	/// # Errors
+	///
+	/// - The errors of [`Transaction::commit`].
+	async fn commit(mut self) -> Result<(), StoreError> {
+		let State::Ready(txn) = mem::replace(&mut self.state, State::Poisoned) else {
+			return Err(StoreError::Poisoned);
+		};
+
+		let committed = txn.commit().await?;
+		let report = match &committed {
+			CommitOutcome::Committed => Report::Committed,
+			CommitOutcome::Conflicted(_) => Report::Conflicted,
+		};
+
+		self.audit.report(report);
+		committed.settled()
+	}
+
+	/// Discard every write.
+	///
+	/// # Errors
+	///
+	/// - The errors of [`Transaction::rollback`].
+	async fn rollback(mut self) -> Result<(), StoreError> {
+		if let State::Ready(txn) = mem::replace(&mut self.state, State::Poisoned) {
+			txn.rollback().await?;
+		}
+
+		self.audit.report(Report::RolledBack);
+		Ok(())
+	}
+}
+
+/// One call on a transaction that is not poisoned. It holds the backend
+/// transaction, and hands it back when it drops, unless a failed call
+/// poisoned it. A call dropped while the backend holds the transaction
+/// leaves it poisoned.
+pub(crate) struct Live<'u> {
+	unit: &'u mut Unit,
+	txn: Option<Box<dyn DriverTxn>>,
+}
+
+impl Drop for Live<'_> {
+	fn drop(&mut self) {
+		if let Some(txn) = self.txn.take() {
+			self.unit.state = State::Ready(txn);
+		}
+	}
+}
+
+impl Live<'_> {
+	/// The id of the transaction.
 	pub(crate) fn id(&self) -> u64 {
-		self.id
+		self.unit.id
 	}
 
-	/// The clock that orders the frames this transaction builds.
+	/// The clock that orders the frames the transaction builds.
 	pub(crate) fn clock(&self) -> &dyn Clock {
-		self.clock.as_ref()
+		self.unit.clock.as_ref()
 	}
 
-	/// The count of writes of this transaction so far.
+	/// The count of writes of the transaction so far.
 	pub(crate) fn written(&self) -> u64 {
-		self.written
+		self.unit.written
 	}
 
 	/// The stored row of each key of `keys`, in their order.
@@ -283,34 +351,35 @@ impl Unit {
 		expected: Option<&Revision>,
 		loaded: u64,
 	) -> Result<(), StoreError> {
-		let confirmed = match self.writes.get(key) {
-			Some(write) => write.confirms(expected, loaded),
+		let own = self.unit.writes.get(key).map(|write| write.confirms(expected, loaded));
+		let confirmed = match own {
+			Some(confirmed) => confirmed,
 			None => self.call("confirm", |txn| txn.confirm(key, expected)).await?,
 		};
 
 		self.note(confirmed.guarded(key))?;
-		self.record("confirm", Event::Confirmed(key))
+		self.record("confirm", Gate::Confirmed(key))
 	}
 
-	/// The answer of `op` on the backend transaction, which this transaction
-	/// holds again after it.
+	/// The answer of `op` on the backend transaction, which this call holds
+	/// again after it.
 	///
 	/// # Errors
 	///
-	/// - [`StoreError::Poisoned`] -- an earlier call failed or was dropped.
+	/// - [`StoreError::Poisoned`] -- an earlier step of this call failed.
 	/// - [`StoreError::Driver`] -- the backend failed, which poisons the transaction.
 	async fn call<'a, A>(
 		&mut self,
 		call: &'static str,
 		op: impl FnOnce(Box<dyn DriverTxn>) -> RowTxnFuture<'a, A>,
 	) -> Result<A, StoreError> {
-		let State::Ready(txn) = mem::replace(&mut self.state, State::Poisoned) else {
+		let Some(txn) = self.txn.take() else {
 			return Err(StoreError::Poisoned);
 		};
 
 		match op(txn).await {
 			Ok((txn, answer)) => {
-				self.state = State::Ready(txn);
+				self.txn = Some(txn);
 				Ok(answer)
 			}
 			Err(error) => {
@@ -327,82 +396,43 @@ impl Unit {
 	///
 	/// - The errors of [`Self::record`].
 	fn wrote(&mut self, verb: &'static str, key: &RowKey, replaced: Replaced) -> Result<(), StoreError> {
-		self.written += 1;
-		let at = self.written;
-		self.writes
+		self.unit.written += 1;
+		let at = self.unit.written;
+		self.unit
+			.writes
 			.entry(key.clone())
 			.and_modify(|write| write.at = at)
 			.or_insert(Write { at, replaced });
 
-		self.record(verb, Event::Wrote(verb, key))
+		self.record(verb, Gate::Wrote(verb, key))
 	}
 
-	/// Record `event` of `call`.
+	/// Record `event` of `call`, before the transaction may commit.
 	///
 	/// # Errors
 	///
 	/// - [`StoreError::Trace`] -- the trace refused the event, which poisons the transaction.
-	fn record(&mut self, call: &'static str, event: Event<'_>) -> Result<(), StoreError> {
-		let recorded = self.audit.record(event);
+	fn record(&mut self, call: &'static str, event: Gate<'_>) -> Result<(), StoreError> {
+		let recorded = self.unit.audit.gate(event);
 		recorded.map_err(|error| {
 			self.poison(call);
 			StoreError::Trace(error)
 		})
 	}
 
-	/// Drop the backend transaction after `call` failed, and record it.
+	/// Drop the backend transaction after `call` failed, and report it.
 	fn poison(&mut self, call: &'static str) {
-		self.state = State::Poisoned;
-
-		// The transaction is poisoned whether or not the trace takes the event.
-		let _ = self.audit.record(Event::Poisoned(call));
+		self.txn = None;
+		self.unit.audit.report(Report::Poisoned(call));
 	}
 
 	/// `answer`, noted when it is an error that lets the work run again.
 	fn note<A>(&mut self, answer: Result<A, StoreError>) -> Result<A, StoreError> {
 		if let Err(error) = &answer {
-			self.retries |= error.retries();
+			self.unit.retries |= error.retries();
 		}
 
 		answer
-	}
-
-	/// Make every write visible together, or none.
-	///
-	/// # Errors
-	///
-	/// - The errors of [`Transaction::commit`].
-	async fn commit(mut self) -> Result<(), StoreError> {
-		let State::Ready(txn) = mem::replace(&mut self.state, State::Poisoned) else {
-			return Err(StoreError::Poisoned);
-		};
-
-		let committed = txn.commit().await?;
-		let event = match &committed {
-			CommitOutcome::Committed => Event::Committed,
-			CommitOutcome::Conflicted(_) => Event::Conflicted,
-		};
-
-		// The event reports a commit the backend already settled, so a trace
-		// that refuses it changes no answer.
-		let _ = self.audit.record(event);
-		committed.settled()
-	}
-
-	/// Discard every write.
-	///
-	/// # Errors
-	///
-	/// - The errors of [`Transaction::rollback`].
-	async fn rollback(mut self) -> Result<(), StoreError> {
-		if let State::Ready(txn) = mem::replace(&mut self.state, State::Poisoned) {
-			txn.rollback().await?;
-		}
-
-		// The event reports a rollback that already happened, so a trace that
-		// refuses it changes no answer.
-		let _ = self.audit.record(Event::RolledBack);
-		Ok(())
 	}
 }
 

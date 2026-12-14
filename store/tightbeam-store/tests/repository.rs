@@ -13,7 +13,7 @@ use tightbeam::transport::policy::RestartExponentialBackoff;
 use tightbeam::urn::Urn;
 use tightbeam::{bps, exactly, tb_assert_spec, tb_scenario, urn, Beamable, TightBeamError, Version};
 use tightbeam_store::events::{COMMITTED, CONFIRMED, CONFLICTED, POISONED, RETRIED, ROLLED_BACK, WROTE};
-use tightbeam_store::{Catalog, MemoryDriver, RowId, Storable, Store, StoreError, Transaction};
+use tightbeam_store::{Catalog, MemoryDriver, Repository, RowId, Storable, Store, StoreError, Transaction};
 use tokio::time::{pause, Instant};
 
 /// A leaf of a colony.
@@ -541,33 +541,72 @@ tb_assert_spec! {
 	}
 }
 
+/// The error of the first remove past the cap of `MemoryKv`, which fails in
+/// the backend and poisons the transaction of `leaves`.
+async fn exhaust(leaves: &mut Repository<'_, Leaf>) -> Option<StoreError> {
+	for index in 0..10_000_u32 {
+		if let Err(error) = leaves.remove(RowId::from(index.to_be_bytes())).await {
+			return Some(error);
+		}
+	}
+
+	None
+}
+
 /// A call that the backend fails, here a write past the cap of `MemoryKv`,
-/// poisons the transaction: each later call answers `Poisoned`, and nothing
-/// commits. The store records on no trace, so the trace holds no event of
-/// each write.
+/// poisons the transaction: each later call answers `Poisoned` before it does
+/// anything, also a confirm of an own write and a put of a frame it would
+/// refuse, and nothing commits. The store records on no trace, so the trace
+/// holds no event of each write.
 async fn poisoned(_trace: &TraceCollector) -> Result<bool, StoreError> {
 	let store: Store<Colony> = Store::from(MemoryDriver::default());
 	let mut txn = store.begin().await?;
 	let mut leaves = txn.repository::<Leaf>();
 	leaves.put(&leaf("north")).await?;
 
-	let mut failed = None;
-	for index in 0..10_000_u32 {
-		if let Err(error) = leaves.remove(RowId::from(index.to_be_bytes())).await {
-			failed = Some(error);
-			break;
-		}
-	}
-
-	let after = leaves.get(north()).await;
+	let guard = leaves.load_for_update(north()).await?;
+	let failed = exhaust(&mut leaves).await;
+	let read = leaves.get(north()).await;
+	let confirmed = leaves.confirm(guard).await;
+	let inadmissible = other_id(&mut txn).await;
 	let committed = txn.commit().await;
-	let mut txn = store.begin().await?;
-	let read = txn.repository::<Leaf>().get(north()).await?;
 
-	let refused = matches!(failed, Some(StoreError::Driver(_)))
-		&& matches!(after, Err(StoreError::Poisoned))
-		&& matches!(committed, Err(StoreError::Poisoned));
-	Ok(refused && read.is_none())
+	let mut txn = store.begin().await?;
+	let kept = txn.repository::<Leaf>().get(north()).await?;
+
+	let calls = matches!(read, Err(StoreError::Poisoned))
+		&& matches!(confirmed, Err(StoreError::Poisoned))
+		&& matches!(inadmissible, Err(StoreError::Poisoned));
+	let refused = matches!(failed, Some(StoreError::Driver(_))) && matches!(committed, Err(StoreError::Poisoned));
+	Ok(calls && refused && kept.is_none())
+}
+
+/// Work that confirms a stale guard of its own write after a failed call
+/// answers `Poisoned` once. The confirm answers no `Conflict` that would run
+/// the work again.
+async fn poisoned_work(_trace: &TraceCollector) -> Result<bool, StoreError> {
+	let retry = RestartExponentialBackoff::new(3, Duration::ZERO, None);
+	let store: Store<Colony> = Store::from(MemoryDriver::default()).with_retry(retry);
+	let attempts = &AtomicUsize::new(0);
+	let answered = store
+		.retry(|txn| {
+			Box::pin(async move {
+				attempts.fetch_add(1, Ordering::SeqCst);
+				let mut leaves = txn.repository::<Leaf>();
+				leaves.put(&leaf("north")).await?;
+
+				let stale = leaves.load_for_update(north()).await?;
+				let swapped = leaves.load_for_update(north()).await?;
+				leaves.swap(swapped, &leaf("south")).await?;
+
+				let failed = exhaust(&mut leaves).await;
+				leaves.confirm(stale).await?;
+				Ok::<_, StoreError>(failed.is_some())
+			})
+		})
+		.await;
+
+	Ok(matches!(answered, Err(StoreError::Poisoned)) && attempts.load(Ordering::SeqCst) == 1)
 }
 
 tb_assert_spec! {
@@ -706,6 +745,7 @@ scenarios! {
 	refusals_do_not_retry => (not_retried, NoRetrySpec),
 	the_last_conflict_surfaces_after_each_delay => (last_conflict, LastConflictSpec),
 	a_failed_call_poisons_the_transaction => (poisoned, PoisonedSpec),
+	poisoned_work_does_not_run_again => (poisoned_work, PoisonedSpec),
 	a_guard_of_another_transaction_or_row_is_refused => (foreign_guard, ForeignGuardSpec),
 	a_guard_lives_across_repositories => (guard_lives, GuardLivesSpec),
 	own_writes_confirm_as_their_guards_hold => (own_writes, OwnWritesSpec),

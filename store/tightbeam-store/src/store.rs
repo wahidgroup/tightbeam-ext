@@ -15,7 +15,7 @@ use tightbeam::trace::TraceCollector;
 use crate::catalog::Catalog;
 use crate::driver::Driver;
 use crate::error::StoreError;
-use crate::events::{Audit, Event};
+use crate::events::{Audit, Gate};
 use crate::frame_type::FrameType;
 use crate::schema::Schema;
 use crate::scope::Scope;
@@ -201,7 +201,7 @@ impl<C: Catalog> Store<C> {
 			let delay = Duration::from_millis(self.retry.delay_ms(retry));
 			retry += 1;
 
-			self.audit.record(Event::Retried(retry)).map_err(StoreError::Trace)?;
+			self.audit.gate(Gate::Retried(retry)).map_err(StoreError::Trace)?;
 			self.clock.sleep(delay).await;
 		}
 	}

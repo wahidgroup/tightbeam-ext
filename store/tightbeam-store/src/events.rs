@@ -40,16 +40,27 @@ pub const POISONED: Urn<'static> = urn!("tightbeam-store", "event:store/poisoned
 #[cfg(feature = "instrument")]
 pub const RETRIED: Urn<'static> = urn!("tightbeam-store", "event:store/retried");
 
-/// One event of a store.
+/// An event recorded before its act. A trace that refuses it stops the act.
 #[cfg_attr(
 	not(feature = "instrument"),
 	expect(dead_code, reason = "only the trace reads an event")
 )]
-pub(crate) enum Event<'a> {
-	/// A write, by its verb, at a row.
+pub(crate) enum Gate<'a> {
+	/// A write, by its verb, at a row, before its transaction may commit.
 	Wrote(&'static str, &'a RowKey),
-	/// A confirmation that holds at a row.
+	/// A confirmation that holds at a row, before its transaction may commit.
 	Confirmed(&'a RowKey),
+	/// A retry, counted from 1, before it runs.
+	Retried(usize),
+}
+
+/// An event recorded after its act. A trace that refuses it changes no
+/// answer, since the act already happened.
+#[cfg_attr(
+	not(feature = "instrument"),
+	expect(dead_code, reason = "only the trace reads an event")
+)]
+pub(crate) enum Report {
 	/// A commit.
 	Committed,
 	/// A commit that conflicted.
@@ -58,8 +69,6 @@ pub(crate) enum Event<'a> {
 	RolledBack,
 	/// A poisoned transaction, by the call that failed.
 	Poisoned(&'static str),
-	/// A retry, counted from 1.
-	Retried(usize),
 }
 
 /// The trace that a store records its events on, if any.
@@ -86,35 +95,53 @@ impl Audit {
 		Self { trace: Some(trace) }
 	}
 
-	/// Record `event`.
+	/// Record `event`, before its act.
 	///
 	/// # Errors
 	///
 	/// - The fault that a fault model of the trace injects at the event.
 	#[cfg(feature = "instrument")]
-	pub(crate) fn record(&self, event: Event<'_>) -> Result<(), TightBeamError> {
+	pub(crate) fn gate(&self, event: Gate<'_>) -> Result<(), TightBeamError> {
 		let Some(trace) = &self.trace else {
 			return Ok(());
 		};
 
 		match event {
-			Event::Wrote(verb, key) => trace.emit_event_with_value(WROTE, verb, key.urn().to_string()),
-			Event::Confirmed(key) => trace.emit_event_with_value(CONFIRMED, "confirm", key.urn().to_string()),
-			Event::Committed => trace.emit_event_with_value(COMMITTED, "commit", ()),
-			Event::Conflicted => trace.emit_event_with_value(CONFLICTED, "commit", ()),
-			Event::RolledBack => trace.emit_event_with_value(ROLLED_BACK, "rollback", ()),
-			Event::Poisoned(call) => trace.emit_event_with_value(POISONED, call, ()),
-			Event::Retried(retry) => trace.emit_event_with_value(RETRIED, "retry", retry),
+			Gate::Wrote(verb, key) => trace.emit_event_with_value(WROTE, verb, key.urn().to_string()),
+			Gate::Confirmed(key) => trace.emit_event_with_value(CONFIRMED, "confirm", key.urn().to_string()),
+			Gate::Retried(retry) => trace.emit_event_with_value(RETRIED, "retry", retry),
 		}
 	}
 
-	/// Record `event`, on no trace.
+	/// Record `event`, after its act.
+	#[cfg(feature = "instrument")]
+	pub(crate) fn report(&self, event: Report) {
+		let Some(trace) = &self.trace else {
+			return;
+		};
+
+		let recorded = match event {
+			Report::Committed => trace.emit_event_with_value(COMMITTED, "commit", ()),
+			Report::Conflicted => trace.emit_event_with_value(CONFLICTED, "commit", ()),
+			Report::RolledBack => trace.emit_event_with_value(ROLLED_BACK, "rollback", ()),
+			Report::Poisoned(call) => trace.emit_event_with_value(POISONED, call, ()),
+		};
+
+		// The act stands whether or not the trace takes its report.
+		let _ = recorded;
+	}
+
+	/// Record `event`, before its act, on no trace.
 	///
 	/// # Errors
 	///
 	/// - None: a store without the `instrument` feature records nothing.
 	#[cfg(not(feature = "instrument"))]
-	pub(crate) fn record(&self, _event: Event<'_>) -> Result<(), TightBeamError> {
+	pub(crate) fn gate(&self, _event: Gate<'_>) -> Result<(), TightBeamError> {
 		Ok(())
 	}
+
+	/// Record `event`, after its act, on no trace.
+	#[cfg(not(feature = "instrument"))]
+	pub(crate) fn report(&self, _event: Report) {}
 }
