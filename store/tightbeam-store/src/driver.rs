@@ -4,20 +4,15 @@ use core::error::Error;
 use core::fmt;
 
 use tightbeam::marker::{MaybeSend, MaybeSendFuture, MaybeSync};
-
-#[cfg(any(test, feature = "testing"))]
 use tightbeam::Frame;
 
+use crate::error::StoreError;
 use crate::frame_type::FrameType;
 use crate::kv::Stored;
+use crate::row_id::RowId;
 use crate::row_key::RowKey;
 use crate::schema::{Projection, Schema};
 use crate::scope::Scope;
-
-#[cfg(any(test, feature = "testing"))]
-use crate::error::StoreError;
-#[cfg(any(test, feature = "testing"))]
-use crate::row_id::RowId;
 
 /// The future of one call of a store port: a boxed future, `Send` off
 /// wasm32, which a driver builds with `Box::pin(async move { .. })`.
@@ -97,8 +92,6 @@ pub struct Row {
 	projection: Projection,
 }
 
-// The contract suite builds the rows of this release.
-#[cfg(any(test, feature = "testing"))]
 impl Row {
 	/// The row of `frame` in `table`, at the row id `metadata.id`.
 	///
@@ -148,6 +141,15 @@ impl Prepared {
 	pub fn foreign(source: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
 		Self::Foreign(source.into())
 	}
+
+	/// This answer as the store answers it: a foreign backend is
+	/// [`StoreError::Layout`].
+	pub(crate) fn ready(self) -> Result<(), StoreError> {
+		match self {
+			Self::Ready => Ok(()),
+			Self::Foreign(reason) => Err(StoreError::Layout(reason)),
+		}
+	}
 }
 
 /// The version of one stored value, which the backend issues at each write.
@@ -189,6 +191,25 @@ pub enum InsertOutcome {
 	Occupied,
 }
 
+impl InsertOutcome {
+	/// This answer to a put at `key`: an occupied key is [`StoreError::Exists`].
+	pub(crate) fn put(self, key: &RowKey) -> Result<(), StoreError> {
+		match self {
+			Self::Inserted => Ok(()),
+			Self::Occupied => Err(StoreError::Exists(key.urn().clone())),
+		}
+	}
+
+	/// This answer to a write at `key` under a guard of an absent row: an
+	/// occupied key is a conflict.
+	pub(crate) fn guarded(self, key: &RowKey) -> Result<(), StoreError> {
+		match self {
+			Self::Inserted => Ok(()),
+			Self::Occupied => Err(StoreError::conflict(Some(key))),
+		}
+	}
+}
+
 /// The answer of a guarded write.
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,6 +218,16 @@ pub enum SwapOutcome {
 	Swapped,
 	/// The key held another revision, or none, so the write did not happen.
 	Stale,
+}
+
+impl SwapOutcome {
+	/// This answer to a guarded write at `key`: a stale guard is a conflict.
+	pub(crate) fn guarded(self, key: &RowKey) -> Result<(), StoreError> {
+		match self {
+			Self::Swapped => Ok(()),
+			Self::Stale => Err(StoreError::conflict(Some(key))),
+		}
+	}
 }
 
 /// The answer of a remove.
@@ -210,6 +241,16 @@ pub enum RemoveOutcome {
 	Stale,
 }
 
+impl RemoveOutcome {
+	/// This answer to a remove at `key`: a stale guard is a conflict.
+	pub(crate) fn guarded(self, key: &RowKey) -> Result<(), StoreError> {
+		match self {
+			Self::Removed => Ok(()),
+			Self::Stale => Err(StoreError::conflict(Some(key))),
+		}
+	}
+}
+
 /// The answer of a read confirmation.
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,6 +260,16 @@ pub enum ConfirmOutcome {
 	Held,
 	/// The key holds another revision, or another presence, than expected.
 	Changed,
+}
+
+impl ConfirmOutcome {
+	/// This answer to a confirmation of `key`: a changed row is a conflict.
+	pub(crate) fn guarded(self, key: &RowKey) -> Result<(), StoreError> {
+		match self {
+			Self::Held => Ok(()),
+			Self::Changed => Err(StoreError::conflict(Some(key))),
+		}
+	}
 }
 
 /// The answer of a commit.
@@ -239,6 +290,17 @@ impl<K> CommitOutcome<K> {
 		match self {
 			Self::Committed => CommitOutcome::Committed,
 			Self::Conflicted(key) => CommitOutcome::Conflicted(key.and_then(named)),
+		}
+	}
+}
+
+impl CommitOutcome<RowKey> {
+	/// This answer as the store answers it: a conflict is
+	/// [`StoreError::Conflict`].
+	pub(crate) fn settled(self) -> Result<(), StoreError> {
+		match self {
+			Self::Committed => Ok(()),
+			Self::Conflicted(key) => Err(StoreError::conflict(key.as_ref())),
 		}
 	}
 }

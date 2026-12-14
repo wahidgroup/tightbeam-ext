@@ -17,17 +17,26 @@ categories = ["database", "data-structures"]
 name = "tightbeam_store"
 
 [features]
-testing = ["dep:tokio", "tightbeam-rs/builder"]
+instrument = ["tightbeam-rs/instrument"]
+testing = ["tokio/macros", "tokio/rt", "tokio/time"]
 
 [dependencies]
 tightbeam-store-derive = { version = "0.1.0", path = "../tightbeam-store-derive" }
-tightbeam-rs = { workspace = true, features = ["std", "digest"] }
-tokio = { workspace = true, optional = true, features = ["macros", "rt", "sync", "time"] }
+tightbeam-rs = { workspace = true, features = ["builder", "digest", "std", "transport"] }
+tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
-tightbeam-store = { path = ".", features = ["testing"] }
+tightbeam-store = { path = ".", features = ["instrument", "testing"] }
 der = { workspace = true, features = ["alloc", "derive"] }
-tightbeam-rs = { workspace = true, features = ["compress", "std", "testing", "tokio", "transport-hpke", "zstd"] }
+tightbeam-rs = { workspace = true, features = [
+	"compress",
+	"std",
+	"testing",
+	"testing-fault",
+	"tokio",
+	"transport-hpke",
+	"zstd",
+] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }
 
 [lints]

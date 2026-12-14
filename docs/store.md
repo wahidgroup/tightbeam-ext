@@ -1,6 +1,6 @@
 # The Frame Store
 
-`tightbeam-store` keeps tightbeam messages as rows, one table per message type. This page specifies how a type declares its table and its row id, how a catalog lists the types of one store, the URN of each row, the metadata a driver indexes, and the two ports through which a backend joins the store.
+`tightbeam-store` keeps tightbeam messages as rows, one table per message type. This page specifies how a type declares its table and its row id, how a catalog lists the types of one store, the URN of each row, how a transaction reads and writes rows, the metadata a driver indexes, and the two ports through which a backend joins the store.
 
 ## Contents
 
@@ -9,6 +9,9 @@
 - [Catalogs](#catalogs)
 - [Row ids](#row-ids)
 - [URNs](#urns)
+- [Transactions](#transactions)
+- [Retry](#retry)
+- [Events](#events)
 - [The metadata schema](#the-metadata-schema)
 - [The native port](#the-native-port)
 - [The native contract](#the-native-contract)
@@ -157,6 +160,131 @@ assert_eq!(BLOCK.row_id_of(key.urn())?, RowId::from(*b"42"));
 assert!(matches!(TX.row_id_of(key.urn()), Err(StoreError::ForeignTable { .. })));
 # Ok::<(), StoreError>(())
 ```
+
+## Transactions
+
+A `Store<C>` holds the types of the catalog `C` on one driver. A `Transaction` reads and writes them, through one `Repository<T>` per type.
+
+| Call                  | Answers                                                                               |
+| --------------------- | ------------------------------------------------------------------------------------- |
+| `put(input)`          | The URN of a new row, or `Exists` when the row id holds a row                         |
+| `get(id)`             | The message of the row, or `None`                                                     |
+| `get_record(id)`      | The `Record` of the row, or `None`                                                    |
+| `remove(id)`          | `Ok`, also for an absent row                                                          |
+| `load_for_update(id)` | A `Guarded` of the row and its revision, or of its absence                            |
+| `swap(guard, input)`  | The URN, or `Conflict` when the row moved since the guard read it                     |
+| `confirm(guard)`      | `Ok`, or `Conflict` when the row moved. The commit fails when the row moves before it |
+
+- A write takes `&T`, a built `Frame`, or a `Record<T>`.
+- The store builds the frame of `&T` at `T::MIN_VERSION`, with the row id as `metadata.id` and the Unix second of the store clock as the order.
+- A built frame holds `T` in cleartext, meets every requirement of `T`, and carries the row id of its message as `metadata.id`. A compressed or sealed body is refused.
+- A swap whose guard read an absent row inserts.
+- A guard is spent once, in the transaction that read it, on a write of its own row. Any other use answers `ForeignGuard`.
+- A confirm of a row this transaction wrote holds when the guard read the row after the last write, or holds what the first write replaced.
+- A transaction reads its own writes. Other transactions see them after `commit`, all together or none.
+- A call that the backend fails, or that its caller drops, poisons the transaction. Each later call answers `Poisoned` before it does anything, so a poisoned transaction answers no `Conflict` that would run the work again. A refusal such as `Exists`, `Conflict`, or `ForeignGuard` leaves it usable.
+- A drop discards every write, as `rollback` does. `finish(answer)` commits an `Ok` and rolls back an `Err`.
+- The first `begin` of a store prepares the tables of its catalog. A backend of another schema version answers `Layout`.
+- The store refuses a get that answers another count of rows than keys with `Batch`, and bytes that are no frame of the row with `Corrupt`.
+
+```rust
+use der::Sequence;
+use tightbeam::Beamable;
+use tightbeam_store::{Catalog, MemoryDriver, RowId, Storable, Store, StoreError};
+
+#[derive(Beamable, Sequence, Storable, Clone, Debug, PartialEq)]
+#[storable(frame_type = "chain-block")]
+pub struct Block {
+	#[storable(id)]
+	pub id: RowId,
+	pub height: u64,
+}
+
+#[derive(Catalog)]
+#[catalog(Block)]
+pub struct Ledger;
+
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() -> Result<(), StoreError> {
+let store: Store<Ledger> = Store::from(MemoryDriver::default());
+let block = Block { id: RowId::from(*b"42"), height: 42 };
+
+let mut txn = store.begin().await?;
+txn.repository::<Block>().put(&block).await?;
+txn.commit().await?;
+
+let mut txn = store.begin().await?;
+let mut blocks = txn.repository::<Block>();
+let guard = blocks.load_for_update(&block.id).await?;
+blocks.swap(guard, &Block { height: 43, ..block.clone() }).await?;
+txn.commit().await?;
+# Ok(())
+# }
+```
+
+## Retry
+
+`Store::retry(work)` runs `work` in a transaction that commits after an `Ok` and rolls back after an `Err`.
+
+- An attempt in which any call or the commit answered `Conflict`, or an abort of the backend, runs again in a new transaction. Any other error returns at once.
+- The policy is a tightbeam `CoreRetryPolicy`. The default retries 3 times, after 10 ms doubled per retry and jittered.
+- Each retry sleeps on the store clock. `SystemClock` parks the thread in a build without the `tokio` feature of tightbeam.
+- The work answers a boxed future. It may borrow what outlives the borrow of the store, and its future stays `Send`.
+- A retry reruns the whole work, so the work changes nothing outside its transaction.
+
+```rust
+# use der::Sequence;
+# use tightbeam::Beamable;
+# use tightbeam_store::{Catalog, MemoryDriver, RowId, Storable, Store, StoreError};
+# #[derive(Beamable, Sequence, Storable, Clone, Debug, PartialEq)]
+# #[storable(frame_type = "chain-block")]
+# pub struct Block {
+# 	#[storable(id)]
+# 	pub id: RowId,
+# 	pub height: u64,
+# }
+# #[derive(Catalog)]
+# #[catalog(Block)]
+# pub struct Ledger;
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() -> Result<(), StoreError> {
+# let store: Store<Ledger> = Store::from(MemoryDriver::default());
+let id = &RowId::from(*b"42");
+let height = store
+	.retry(|txn| {
+		Box::pin(async move {
+			let mut blocks = txn.repository::<Block>();
+			let guard = blocks.load_for_update(id).await?;
+			let current = guard.current().map(|record| record.message()).transpose()?;
+			let height = current.map_or(0, |block| block.height + 1);
+			blocks.swap(guard, &Block { id: id.clone(), height }).await?;
+			Ok::<_, StoreError>(height)
+		})
+	})
+	.await?;
+
+assert_eq!(height, 0);
+# Ok(())
+# }
+```
+
+## Events
+
+With the `instrument` feature, `Store::with_trace` records the events of the store on a tightbeam trace.
+
+| Event                 | Label                   | Value              |
+| --------------------- | ----------------------- | ------------------ |
+| `events::WROTE`       | `put`, `swap`, `remove` | the URN of the row |
+| `events::CONFIRMED`   | `confirm`               | the URN of the row |
+| `events::COMMITTED`   | `commit`                | none               |
+| `events::CONFLICTED`  | `commit`                | none               |
+| `events::ROLLED_BACK` | `rollback`              | none               |
+| `events::POISONED`    | the call that failed    | none               |
+| `events::RETRIED`     | `retry`                 | the retry, from 1  |
+
+- A trace that refuses the event of a write or a confirm, as under an injected fault, fails the call with `StoreError::Trace` and poisons the transaction, so no write commits unrecorded.
+- A trace that refuses a retry event answers `StoreError::Trace`, and the work does not run again.
+- The events of a commit, a rollback, and a poisoned transaction report what the backend already did. A trace that refuses one changes no answer.
 
 ## The metadata schema
 
