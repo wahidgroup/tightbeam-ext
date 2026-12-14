@@ -65,11 +65,11 @@ A `Store` of a catalog opens transactions on a driver, and each transaction read
 # #[derive(Catalog)]
 # #[catalog(HiveLeaf)]
 # pub struct Colony;
-use tightbeam_store::{MemoryDriver, Store, StoreError};
+use tightbeam_store::{MemoryDriver, NoAdmissions, Store, StoreError};
 
 # #[tokio::main(flavor = "current_thread")]
 # async fn main() -> Result<(), StoreError> {
-let store: Store<Colony> = Store::from(MemoryDriver::default());
+let store: Store<Colony> = Store::new(MemoryDriver::default(), NoAdmissions);
 let leaf = HiveLeaf { id: RowId::from(*b"leaf-42"), colony: String::from("north") };
 
 let mut txn = store.begin().await?;

@@ -5,7 +5,9 @@ use std::panic::{self, UnwindSafe};
 use der::Sequence;
 use tightbeam::Beamable;
 
+use crate::admission::NoAdmissions;
 use crate::catalog::{Catalog, Holds, Tables};
+use crate::claim::Claim;
 use crate::frame_type::FrameType;
 use crate::owner::Owner;
 use crate::row_id::RowId;
@@ -51,7 +53,9 @@ impl Storable for Leaf {
 pub(crate) struct Colony;
 
 impl Catalog for Colony {
-	const TABLES: Tables = Tables::new(&[(Leaf::FRAME_TYPE, Leaf::OWNER)]);
+	const TABLES: Tables = Tables::new(&[Claim::of::<Leaf>()]);
+
+	type Admissions = NoAdmissions;
 }
 
 impl Holds<Leaf> for Colony {}

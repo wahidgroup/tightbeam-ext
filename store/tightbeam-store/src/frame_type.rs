@@ -26,6 +26,17 @@ const BYTE_REFUSAL: &str = "a frame type holds lowercase ASCII letters, digits, 
 /// The refusal of a name with the reserved prefix.
 const PREFIX_REFUSAL: &str = "the tightbeam- prefix of a frame type is reserved";
 
+/// The refusal of a table of this crate without the reserved prefix.
+const UNRESERVED_REFUSAL: &str = "a table of the crate starts with the tightbeam- prefix";
+
+/// The refusal of a table of this crate that takes the name of the layout
+/// partition.
+const LAYOUT_REFUSAL: &str = "no table of the crate takes the name of the layout partition";
+
+/// The partition of the layout record of an [`Indexed`](crate::Indexed)
+/// backend. It shares the names of the tables, so no table takes it.
+pub(crate) const LAYOUT_PARTITION: &str = "tightbeam-layout";
+
 /// The name of the table that one [`Storable`](crate::Storable) type fills.
 ///
 /// A frame type holds 1 to 63 lowercase ASCII letters, digits, and hyphens,
@@ -43,6 +54,13 @@ const PREFIX_REFUSAL: &str = "the tightbeam- prefix of a frame type is reserved"
 pub struct FrameType(&'static str);
 
 impl FrameType {
+	/// The table of the claim of each table of a backend: [docs/store.md](https://github.com/wahidgroup/tightbeam-ext/blob/master/docs/store.md#claims).
+	pub(crate) const CLAIMS: Self = Self::reserved("tightbeam-claims");
+
+	/// The tables of this crate, which a store prepares with the tables of its
+	/// catalog.
+	pub(crate) const RESERVED: [Self; 1] = [Self::CLAIMS];
+
 	/// The frame type `name`.
 	///
 	/// # Panics
@@ -50,6 +68,39 @@ impl FrameType {
 	/// - `name` breaks the grammar of a frame type. In a `const` item, the
 	///   panic is a compile error.
 	pub const fn from_static(name: &'static str) -> Self {
+		let frame_type = Self::checked(name);
+		if Self::starts_with(name.as_bytes(), RESERVED) {
+			panic!("{}", PREFIX_REFUSAL);
+		}
+
+		frame_type
+	}
+
+	/// The frame type `name` of a table of this crate.
+	///
+	/// # Panics
+	///
+	/// - `name` breaks the grammar of a frame type, does not start with the
+	///   reserved prefix, or is the layout partition. In a `const` item, the
+	///   panic is a compile error.
+	const fn reserved(name: &'static str) -> Self {
+		let frame_type = Self::checked(name);
+		if !Self::starts_with(name.as_bytes(), RESERVED) {
+			panic!("{}", UNRESERVED_REFUSAL);
+		}
+		if frame_type.same_as(&Self(LAYOUT_PARTITION)) {
+			panic!("{}", LAYOUT_REFUSAL);
+		}
+
+		frame_type
+	}
+
+	/// The frame type `name`, in the grammar, whatever its prefix.
+	///
+	/// # Panics
+	///
+	/// - `name` breaks the grammar of a frame type.
+	const fn checked(name: &'static str) -> Self {
 		let bytes = name.as_bytes();
 		if bytes.is_empty() || bytes.len() > MAX_LEN {
 			panic!("{}", LENGTH_REFUSAL);
@@ -65,10 +116,6 @@ impl FrameType {
 			}
 
 			index += 1;
-		}
-
-		if Self::starts_with(bytes, RESERVED) {
-			panic!("{}", PREFIX_REFUSAL);
 		}
 
 		Self(name)
@@ -193,6 +240,24 @@ mod tests {
 			bad_last_byte => ("leaf.", BYTE_REFUSAL),
 			reserved_prefix => ("tightbeam-claims", PREFIX_REFUSAL),
 			reserved_prefix_alone => ("tightbeam-", PREFIX_REFUSAL),
+		}
+	}
+
+	#[test]
+	fn the_tables_of_the_crate_take_the_reserved_prefix() {
+		let names: Vec<&str> = FrameType::RESERVED.iter().map(FrameType::as_str).collect();
+		assert_eq!(names, ["tightbeam-claims"]);
+	}
+
+	tightbeam::tb_cases! {
+		fn a_table_of_the_crate_outside_the_grammar_panics((name, message): (&'static str, &'static str)) {
+			assert_eq!(panic_message(|| FrameType::reserved(name)).as_deref(), Some(message));
+		}
+		cases {
+			no_prefix => ("colony-claims", UNRESERVED_REFUSAL),
+			the_word_without_its_hyphen => ("tightbeam", UNRESERVED_REFUSAL),
+			outside_the_grammar => ("tightbeam-Claims", BYTE_REFUSAL),
+			the_layout_partition => (LAYOUT_PARTITION, LAYOUT_REFUSAL),
 		}
 	}
 

@@ -1,5 +1,7 @@
 //! The typed row path of a store on the backend that ships with it.
 
+mod common;
+
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::io;
@@ -7,14 +9,18 @@ use std::io;
 use der::Sequence;
 use tightbeam::builder::{FrameBuilder, TypeBuilder};
 use tightbeam::compress::ZstdCompression;
-use tightbeam::testing::{FaultModel, ScenarioConfig, SetupEnv};
+use tightbeam::testing::SetupEnv;
 use tightbeam::trace::TraceCollector;
 use tightbeam::transport::policy::RestartExponentialBackoff;
 use tightbeam::urn::Urn;
-use tightbeam::{bps, exactly, tb_assert_spec, tb_scenario, urn, Beamable, TightBeamError, Version};
+use tightbeam::{exactly, tb_assert_spec, tb_scenario, Beamable, TightBeamError, Version};
 use tightbeam_store::events::{COMMITTED, CONFIRMED, CONFLICTED, POISONED, RETRIED, ROLLED_BACK, WROTE};
-use tightbeam_store::{Catalog, MemoryDriver, Repository, RowId, Storable, Store, StoreError, Transaction};
+use tightbeam_store::{
+	Catalog, MemoryDriver, NoAdmissions, Repository, RowId, Storable, Store, StoreError, Transaction,
+};
 use tokio::time::{pause, Instant};
+
+use common::{scenarios, HELD};
 
 /// A leaf of a colony.
 #[derive(Beamable, Sequence, Storable, Clone, Debug, PartialEq)]
@@ -46,9 +52,6 @@ struct Deed {
 #[catalog(Leaf, Seed, Deed)]
 struct Colony;
 
-/// Whether the expectation of a scenario held.
-const HELD: Urn<'static> = urn!("test", "event:store-repository/held");
-
 /// The URN of the leaf `north`.
 const NORTH_URN: &str = "urn:tightbeam:store:colony-leaf:6e6f727468";
 
@@ -71,7 +74,9 @@ fn seed() -> Seed {
 /// retries wait no time.
 fn colony(trace: &TraceCollector) -> Store<Colony> {
 	let retry = RestartExponentialBackoff::new(3, Duration::ZERO, None);
-	Store::from(MemoryDriver::default()).with_trace(trace.share()).with_retry(retry)
+	Store::new(MemoryDriver::default(), NoAdmissions)
+		.with_trace(trace.share())
+		.with_retry(retry)
 }
 
 /// Commit `leaf` in a transaction of its own.
@@ -89,41 +94,6 @@ async fn rival(store: &Store<Colony>, leaf: &Leaf) -> Result<(), StoreError> {
 
 	leaves.swap(guard, leaf).await?;
 	txn.commit().await
-}
-
-/// A trace whose fault model refuses every record of `event`, as a sink that
-/// fails does.
-fn refusing(event: Urn<'static>) -> TraceCollector {
-	let refused = || TightBeamError::ChannelClosed;
-	let model = FaultModel::default().with_event_fault(event, refused, bps!(10000));
-	TraceCollector::new().with_fault_model(model)
-}
-
-/// A scenario per body: the body runs on the trace of the scenario, which
-/// refuses the event that follows the spec, if any, and the spec grades
-/// whether its expectation held.
-macro_rules! scenarios {
-	($($name:ident => ($body:ident, $spec:ident $(, $refused:ident)?)),+ $(,)?) => {
-		$(
-			tb_scenario! {
-				name: $name,
-				config: scenarios!(@config $spec $(, $refused)?),
-				environment Bare {
-					exec: |SetupEnv { trace, .. }| async move {
-						let held = $body(&trace).await.map_err(io::Error::other)?;
-						trace.event_with(HELD, &[], held)?;
-						Ok(())
-					}
-				}
-			}
-		)+
-	};
-	(@config $spec:ident) => {
-		ScenarioConfig::builder().with_spec($spec::latest()).build()
-	};
-	(@config $spec:ident, $refused:ident) => {
-		ScenarioConfig::builder().with_spec($spec::latest()).with_trace(refusing($refused)).build()
-	};
 }
 
 tb_assert_spec! {
@@ -559,7 +529,7 @@ async fn exhaust(leaves: &mut Repository<'_, Leaf>) -> Option<StoreError> {
 /// refuse, and nothing commits. The store records on no trace, so the trace
 /// holds no event of each write.
 async fn poisoned(_trace: &TraceCollector) -> Result<bool, StoreError> {
-	let store: Store<Colony> = Store::from(MemoryDriver::default());
+	let store: Store<Colony> = Store::new(MemoryDriver::default(), NoAdmissions);
 	let mut txn = store.begin().await?;
 	let mut leaves = txn.repository::<Leaf>();
 	leaves.put(&leaf("north")).await?;
@@ -586,7 +556,7 @@ async fn poisoned(_trace: &TraceCollector) -> Result<bool, StoreError> {
 /// the work again.
 async fn poisoned_work(_trace: &TraceCollector) -> Result<bool, StoreError> {
 	let retry = RestartExponentialBackoff::new(3, Duration::ZERO, None);
-	let store: Store<Colony> = Store::from(MemoryDriver::default()).with_retry(retry);
+	let store: Store<Colony> = Store::new(MemoryDriver::default(), NoAdmissions).with_retry(retry);
 	let attempts = &AtomicUsize::new(0);
 	let answered = store
 		.retry(|txn| {

@@ -5,6 +5,7 @@ use core::slice;
 
 use tightbeam::urn::Urn;
 
+use crate::admission::Admission;
 use crate::driver::{Revision, Row};
 use crate::error::StoreError;
 use crate::guarded::Guarded;
@@ -22,13 +23,15 @@ use crate::transaction::{Live, Unit};
 /// before it does anything.
 pub struct Repository<'t, T> {
 	unit: &'t mut Unit,
+	admission: &'t dyn Admission<T>,
 	rows: PhantomData<fn() -> T>,
 }
 
 impl<'t, T: Storable> Repository<'t, T> {
-	/// The rows of `T` in the transaction of `unit`.
-	pub(crate) fn new(unit: &'t mut Unit) -> Self {
-		Self { unit, rows: PhantomData }
+	/// The rows of `T` in the transaction of `unit`, whose writes `admission`
+	/// admits.
+	pub(crate) fn new(unit: &'t mut Unit, admission: &'t dyn Admission<T>) -> Self {
+		Self { unit, admission, rows: PhantomData }
 	}
 
 	/// Write `input` as a new row, and answer its URN.
@@ -36,6 +39,7 @@ impl<'t, T: Storable> Repository<'t, T> {
 	/// # Errors
 	///
 	/// - [`StoreError::Exists`] -- a row holds the row id. The transaction stays usable.
+	/// - [`StoreError::Refused`] -- the admission of `T` refused the record. The transaction stays usable.
 	/// - [`StoreError::Frame`], [`StoreError::FrameId`], [`StoreError::RowIdLength`] -- `input` builds or admits no frame of `T`.
 	/// - [`StoreError::FieldLength`], [`StoreError::FieldCount`] -- the metadata of the frame does not project.
 	/// - [`StoreError::Poisoned`], [`StoreError::Driver`], [`StoreError::Trace`] -- the transaction failed.
@@ -44,6 +48,7 @@ impl<'t, T: Storable> Repository<'t, T> {
 		let record = input.into_record(live.clock())?;
 		let row = Row::new(T::FRAME_TYPE, record.frame())?;
 
+		record.admit(self.admission)?;
 		live.put(&row).await?;
 		Ok(record.urn().clone())
 	}
@@ -112,6 +117,7 @@ impl<'t, T: Storable> Repository<'t, T> {
 		let spent = guard.admit(live.id(), &record)?;
 		let row = Row::new(T::FRAME_TYPE, record.frame())?;
 
+		record.admit(self.admission)?;
 		live.swap(&row, spent.revision.as_ref()).await?;
 		Ok(record.urn().clone())
 	}

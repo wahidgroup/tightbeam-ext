@@ -98,6 +98,26 @@ impl Owner {
 		self.0
 	}
 
+	/// Whether `self` and `other` name one owner, in a `const` context.
+	pub(crate) const fn same_as(&self, other: &Self) -> bool {
+		let left = self.0.as_bytes();
+		let right = other.0.as_bytes();
+		if left.len() != right.len() {
+			return false;
+		}
+
+		let mut index = 0;
+		while index < left.len() {
+			if left[index] != right[index] {
+				return false;
+			}
+
+			index += 1;
+		}
+
+		true
+	}
+
 	/// The index of the first `::` of `bytes`. Neither part admits a colon, so
 	/// the grammar of each part refuses a second one.
 	///
@@ -141,6 +161,20 @@ mod tests {
 			one_byte_parts => "c::L",
 			longest_crate => "a234567890123456789012345678901234567890123456789012345678901234::L",
 			longest_type => "c::A234567890123456789012345678901234567890123456789012345678901234",
+		}
+	}
+
+	tightbeam::tb_cases! {
+		fn same_as_compares_names((left, right, same): (&'static str, &'static str, bool)) {
+			assert_eq!(Owner::from_static(left).same_as(&Owner::from_static(right)), same);
+		}
+		cases {
+			equal => ("colony::Leaf", "colony::Leaf", true),
+			prefix => ("colony::Lea", "colony::Leaf", false),
+			longer => ("colony::Leaf", "colony::Lea", false),
+			/// The loop reads the last byte too.
+			last_byte => ("colony::Leaf", "colony::Lean", false),
+			other_crate => ("hive::Leaf", "bark::Leaf", false),
 		}
 	}
 

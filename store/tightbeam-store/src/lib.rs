@@ -5,7 +5,9 @@
 #[doc = include_str!("../../../docs/store.md")]
 mod docs_store {}
 
+mod admission;
 mod catalog;
+mod claim;
 mod driver;
 mod error;
 #[cfg(feature = "instrument")]
@@ -17,6 +19,7 @@ mod guarded;
 mod indexed;
 mod kv;
 mod memory;
+mod opening;
 mod owner;
 mod record;
 mod repository;
@@ -35,7 +38,9 @@ mod test_support;
 #[cfg(feature = "testing")]
 pub mod testing;
 
+pub use admission::{Admission, NoAdmissions, Refusal};
 pub use catalog::{Catalog, Holds, Tables};
+pub use claim::Claim;
 pub use driver::{
 	CommitOutcome, ConfirmOutcome, Driver, DriverError, DriverFuture, DriverTxn, InsertOutcome, Prepared,
 	RemoveOutcome, Revision, Row, RowTxnFuture, SwapOutcome,

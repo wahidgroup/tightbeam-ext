@@ -11,6 +11,8 @@
 - [URNs](#urns)
 - [Transactions](#transactions)
 - [Retry](#retry)
+- [Admission](#admission)
+- [Claims](#claims)
 - [Events](#events)
 - [The metadata schema](#the-metadata-schema)
 - [The native port](#the-native-port)
@@ -27,15 +29,16 @@
 
 A tightbeam `Message` derives `Storable`:
 
-| Attribute                         | On         | Sets                                      |
-| --------------------------------- | ---------- | ----------------------------------------- |
-| `#[storable(frame_type = "...")]` | the struct | `Storable::FRAME_TYPE`, the table         |
-| `#[storable(id)]`                 | one field  | `Storable::row_id`, a clone of that field |
+| Attribute                         | On         | Sets                                                           |
+| --------------------------------- | ---------- | -------------------------------------------------------------- |
+| `#[storable(frame_type = "...")]` | the struct | `Storable::FRAME_TYPE`, the table                              |
+| `#[storable(id)]`                 | one field  | `Storable::row_id`, a clone of that field                      |
+| `#[storable(admitted)]`           | the struct | `Storable::ADMITTED`, an [admission](#admission) on each write |
 
 - The id field is a `RowId`.
 - `Storable::OWNER` is the crate name and the type name, `crate::Type`. A raw name such as `r#Leaf` records `Leaf`.
 - A type name that is no ASCII identifier of at most 64 bytes fails to compile, through the grammar of `Owner`.
-- The derive refuses a generic struct, an enum, a tuple struct, a second `frame_type`, and no `id` field or two.
+- The derive refuses a generic struct, an enum, a tuple struct, a second `frame_type` or `admitted`, and no `id` field or two.
 - A hand-written impl of `Storable` stays legal.
 
 ```rust
@@ -60,7 +63,7 @@ assert_eq!(Block::OWNER.as_str(), "tightbeam-store::Block");
 A `FrameType` names one table:
 
 - 1 to 63 bytes of lowercase ASCII letters, digits, and hyphens, starting with a letter.
-- The `tightbeam-` prefix is reserved for the tables of the crate.
+- The `tightbeam-` prefix is reserved for the tables of the crate, such as `tightbeam-claims`, and for the layout partition `tightbeam-layout` of `Indexed`.
 - `FrameType::from_static` checks the grammar. In a `const` item, a name that breaks it is a compile error.
 
 An `Owner` names the crate and the type that own a table, written `crate::Type`:
@@ -107,14 +110,20 @@ assert!(holds::<Ledger, Block>());
 assert!(holds::<Mempool, Tx>());
 ```
 
-| Mistake                                         | Result                                |
-| ----------------------------------------------- | ------------------------------------- |
-| Two listed types claim one table                | A compile error from `Tables::new`    |
-| One type listed twice                           | A refusal of the derive               |
-| A type the catalog does not list, under `Holds` | A compile error: the bound is not met |
+| Mistake                                                                  | Result                                                           |
+| ------------------------------------------------------------------------ | ---------------------------------------------------------------- |
+| Two listed types claim one table                                         | A compile error from `Tables::new`                               |
+| One type listed twice                                                    | A refusal of the derive                                          |
+| A mark other than `admitted`                                             | A refusal of the derive                                          |
+| A mark that the type does not carry, or none on a type that does         | A compile error at `cargo check`                                 |
+| Two admitted types whose names give one field                            | A refusal of the derive, which names the field                   |
+| A type the catalog does not list, under `Holds`                          | A compile error: the bound is not met                            |
+| A hand-written `Holds` of a type whose `Claim` the catalog does not list | A compile error at `cargo build`, once code opens its repository |
 
-- `Tables::new` is the one constructor of `Catalog::TABLES`, so a hand-written catalog runs the same check.
+- `Tables::new` is the one constructor of `Catalog::TABLES`, so a hand-written catalog runs the same check. It takes the `Claim::of::<T>()` of each type: the table, the owner, and the admitted mark of `T`, which no entry can state apart from the type.
 - The derive also evaluates its tables in a `const _`, so `cargo check` reports a derived catalog's clash. A hand-written catalog reports it at `cargo build`, once code reads its `TABLES`.
+- A type that is `#[storable(admitted)]` is listed `Block(admitted)`, and takes an [admission](#admission) on each write. `Catalog::Admissions` holds one per admitted type, and is `NoAdmissions` when the catalog lists none.
+- `Holds<T>` requires that the admissions of the catalog implement `Admission<T>`. A hand-written catalog with `NoAdmissions` that holds an admitted type fails at `cargo build`, once code opens its repository.
 
 ## Row ids
 
@@ -167,12 +176,12 @@ A `Store<C>` holds the types of the catalog `C` on one driver. A `Transaction` r
 
 | Call                  | Answers                                                                               |
 | --------------------- | ------------------------------------------------------------------------------------- |
-| `put(input)`          | The URN of a new row, or `Exists` when the row id holds a row                         |
+| `put(input)`          | The URN of a new row, `Exists` when the row id holds a row, or `Refused`              |
 | `get(id)`             | The message of the row, or `None`                                                     |
 | `get_record(id)`      | The `Record` of the row, or `None`                                                    |
 | `remove(id)`          | `Ok`, also for an absent row                                                          |
 | `load_for_update(id)` | A `Guarded` of the row and its revision, or of its absence                            |
-| `swap(guard, input)`  | The URN, or `Conflict` when the row moved since the guard read it                     |
+| `swap(guard, input)`  | The URN, `Conflict` when the row moved since the guard read it, or `Refused`          |
 | `confirm(guard)`      | `Ok`, or `Conflict` when the row moved. The commit fails when the row moves before it |
 
 - A write takes `&T`, a built `Frame`, or a `Record<T>`.
@@ -182,15 +191,16 @@ A `Store<C>` holds the types of the catalog `C` on one driver. A `Transaction` r
 - A guard is spent once, in the transaction that read it, on a write of its own row. Any other use answers `ForeignGuard`.
 - A confirm of a row this transaction wrote holds when the guard read the row after the last write, or holds what the first write replaced.
 - A transaction reads its own writes. Other transactions see them after `commit`, all together or none.
-- A call that the backend fails, or that its caller drops, poisons the transaction. Each later call answers `Poisoned` before it does anything, so a poisoned transaction answers no `Conflict` that would run the work again. A refusal such as `Exists`, `Conflict`, or `ForeignGuard` leaves it usable.
+- A call that the backend fails, or that its caller drops, poisons the transaction. Each later call answers `Poisoned` before it does anything, so a poisoned transaction answers no `Conflict` that would run the work again. A refusal such as `Exists`, `Conflict`, `ForeignGuard`, or `Refused` leaves it usable.
 - A drop discards every write, as `rollback` does. `finish(answer)` commits an `Ok` and rolls back an `Err`.
-- The first `begin` of a store prepares the tables of its catalog. A backend of another schema version answers `Layout`.
+- `Store::new(driver, admissions)` builds a store. A catalog that lists no [admitted](#admission) type takes `NoAdmissions`.
+- The first `begin` of a store prepares the tables of its catalog, then [claims](#claims) them. A backend of another schema version answers `Layout`.
 - The store refuses a get that answers another count of rows than keys with `Batch`, and bytes that are no frame of the row with `Corrupt`.
 
 ```rust
 use der::Sequence;
 use tightbeam::Beamable;
-use tightbeam_store::{Catalog, MemoryDriver, RowId, Storable, Store, StoreError};
+use tightbeam_store::{Catalog, MemoryDriver, NoAdmissions, RowId, Storable, Store, StoreError};
 
 #[derive(Beamable, Sequence, Storable, Clone, Debug, PartialEq)]
 #[storable(frame_type = "chain-block")]
@@ -206,7 +216,7 @@ pub struct Ledger;
 
 # #[tokio::main(flavor = "current_thread")]
 # async fn main() -> Result<(), StoreError> {
-let store: Store<Ledger> = Store::from(MemoryDriver::default());
+let store: Store<Ledger> = Store::new(MemoryDriver::default(), NoAdmissions);
 let block = Block { id: RowId::from(*b"42"), height: 42 };
 
 let mut txn = store.begin().await?;
@@ -226,7 +236,7 @@ txn.commit().await?;
 
 `Store::retry(work)` runs `work` in a transaction that commits after an `Ok` and rolls back after an `Err`.
 
-- An attempt in which any call or the commit answered `Conflict`, or an abort of the backend, runs again in a new transaction. Any other error returns at once.
+- An attempt in which the begin, any call, or the commit answered `Conflict`, or an abort of the backend, runs again in a new transaction. Any other error returns at once.
 - The policy is a tightbeam `CoreRetryPolicy`. The default retries 3 times, after 10 ms doubled per retry and jittered.
 - Each retry sleeps on the store clock. `SystemClock` parks the thread in a build without the `tokio` feature of tightbeam.
 - The work answers a boxed future. It may borrow what outlives the borrow of the store, and its future stays `Send`.
@@ -235,7 +245,7 @@ txn.commit().await?;
 ```rust
 # use der::Sequence;
 # use tightbeam::Beamable;
-# use tightbeam_store::{Catalog, MemoryDriver, RowId, Storable, Store, StoreError};
+# use tightbeam_store::{Catalog, MemoryDriver, NoAdmissions, RowId, Storable, Store, StoreError};
 # #[derive(Beamable, Sequence, Storable, Clone, Debug, PartialEq)]
 # #[storable(frame_type = "chain-block")]
 # pub struct Block {
@@ -248,7 +258,7 @@ txn.commit().await?;
 # pub struct Ledger;
 # #[tokio::main(flavor = "current_thread")]
 # async fn main() -> Result<(), StoreError> {
-# let store: Store<Ledger> = Store::from(MemoryDriver::default());
+# let store: Store<Ledger> = Store::new(MemoryDriver::default(), NoAdmissions);
 let id = &RowId::from(*b"42");
 let height = store
 	.retry(|txn| {
@@ -268,21 +278,149 @@ assert_eq!(height, 0);
 # }
 ```
 
+## Admission
+
+An `Admission<T>` is a check of the application that each `put` and `swap` of `T` runs on its record, before the write. A type marked `#[storable(admitted)]` takes one in each store of it: its catalog lists it `Block(admitted)`, and `Store::new` takes the admission.
+
+```rust
+use der::Sequence;
+use tightbeam::Beamable;
+use tightbeam_store::{Admission, Catalog, MemoryDriver, Record, Refusal, RowId, Storable, Store, StoreError};
+
+#[derive(Beamable, Sequence, Storable, Clone, Debug, PartialEq)]
+#[storable(frame_type = "chain-block", admitted)]
+pub struct Block {
+	#[storable(id)]
+	pub id: RowId,
+	pub height: u64,
+}
+
+#[derive(Catalog)]
+#[catalog(Block(admitted))]
+pub struct Ledger;
+
+/// Blocks above the genesis block alone.
+struct AboveGenesis;
+
+impl Admission<Block> for AboveGenesis {
+	fn admit(&self, record: &Record<Block>) -> Result<(), Refusal> {
+		let block = record.message()?;
+		if block.height == 0 {
+			return Err(Refusal::new("the genesis block is built in"));
+		}
+
+		Ok(())
+	}
+}
+
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() -> Result<(), StoreError> {
+let store = Store::<Ledger>::new(MemoryDriver::default(), LedgerAdmissions { block: Box::new(AboveGenesis) });
+
+let mut txn = store.begin().await?;
+let genesis = txn.repository::<Block>().put(&Block { id: RowId::from(*b"0"), height: 0 }).await;
+let Err(StoreError::Refused { urn, refusal }) = genesis else {
+	panic!("the admission takes no genesis block");
+};
+assert_eq!(urn.to_string(), "urn:tightbeam:store:chain-block:30");
+assert_eq!(refusal.to_string(), "the genesis block is built in");
+
+txn.repository::<Block>().put(&Block { id: RowId::from(*b"1"), height: 1 }).await?;
+txn.commit().await?;
+# Ok(())
+# }
+```
+
+- The admission belongs to the type, so every catalog that lists `Block` lists it `Block(admitted)`. A mark that disagrees with the type fails `cargo check`.
+- The claim of a table records the mark. Of two types of one owner under two marks, such as a copy in another module, the one that opens second answers `StoreError::Marked` at its first `begin`. Two such types in two programs are a clash, not a change of the mark: move one to another table, and never reclaim between them.
+- The derive writes the admissions struct, named after the catalog, such as `LedgerAdmissions`. It holds one field per admitted type, named after the type in snake case: `block` for `Block`, `hive_leaf` for `HiveLeaf`. An acronym reads as one word, so `HTTPServer` gives `http_server`.
+- A store of an admitted catalog takes its admissions in `Store::new`. `NoAdmissions` in their place fails to compile, as a mismatched type.
+- A refusal answers `StoreError::Refused` with the URN of the row and the `Refusal`, writes nothing, and leaves the transaction usable. Work that meets it does not retry.
+- `Refusal::reason` and `Refusal::into_reason` hand back the error of the check, to downcast. A `StoreError` converts into a `Refusal`, so a check may `?` the decode of its record.
+- The check runs inside the transaction. It reads in-process state, such as a tightbeam `CertificateTrustStore`, and calls no other service, which would hold the transaction open.
+
+## Claims
+
+Each table belongs to one program, the owner that its catalog names. The store keeps the owner of each table as a row of the reserved table `tightbeam-claims`, so every driver stores claims as rows, with no port method of their own.
+
+| Act                     | When                                                                | Writes                                                                  | Refuses                                                                             |
+| ----------------------- | ------------------------------------------------------------------- | ----------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Claim                   | The first `begin` of a store, once                                  | A claim of each table that has none                                     | `Claimed`, when another owner holds a table, `Marked`, when it holds the other mark |
+| `Store::reclaim::<T>()` | After a rename of the crate or type of `T`, or a change of its mark | The claim of the table of `T`, from any owner, unless it is that of `T` | none                                                                                |
+
+- The first `begin` prepares the tables, then claims every table of the catalog in one transaction. A claim that the backend holds for the same owner holds the commit, so a reclaim that moves it first fails the claim. A refusal rolls back each claim, and leaves the prepared tables, which depend on the schema alone. A failed or dropped first `begin` runs again at the next one.
+- The claims and `reclaim` run under the retry policy of the store. Of two stores that claim one free table at the same time, the later conflicts. Its next attempt answers `Claimed` for another owner, `Marked` for the other mark, and takes the same claim.
+- A claim holds the owner and the admitted mark of the type. A type that gains or drops `#[storable(admitted)]` answers `Marked` until a reclaim.
+- An admission checks each write of a store whose type is admitted. It checks no row that the table held before the gain of the mark, and no row that a store of the old version writes.
+- `reclaim` moves the claim from any owner and either mark. Ship the call with the change, in the new version alone: after a rename, when `Claimed` names the old owner of `T` as its `holder`, and after a change of the mark, on `Marked`. An old version that carries no call answers the refusal and stops, so the claim moves once. Never reclaim for a table of another program.
+- `reclaim` runs in a transaction of its own, outside the first `begin`, so a store refused with `Claimed` or `Marked` can reclaim, then begin.
+- A running store of the old version keeps writing after a `reclaim`, so a rolling rename or change of the mark works. Its next first `begin`, after a restart, answers `Claimed` or `Marked`. Deploy the change, then reclaim.
+- An owner is the crate name and the type name, so a move between modules keeps it.
+
+```rust
+use der::Sequence;
+use tightbeam::Beamable;
+use tightbeam_store::{Catalog, MemoryDriver, NoAdmissions, RowId, Storable, Store, StoreError};
+
+#[derive(Beamable, Sequence, Storable, Clone, Debug, PartialEq)]
+#[storable(frame_type = "chain-block")]
+pub struct Block {
+	#[storable(id)]
+	pub id: RowId,
+}
+
+/// The block after a rename, on its table.
+#[derive(Beamable, Sequence, Storable, Clone, Debug, PartialEq)]
+#[storable(frame_type = "chain-block")]
+pub struct RenamedBlock {
+	#[storable(id)]
+	pub id: RowId,
+}
+
+#[derive(Catalog)]
+#[catalog(Block)]
+pub struct Ledger;
+
+#[derive(Catalog)]
+#[catalog(RenamedBlock)]
+pub struct Renamed;
+
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() -> Result<(), StoreError> {
+let driver = MemoryDriver::default();
+Store::<Ledger>::new(driver.clone(), NoAdmissions).begin().await?;
+
+let store = Store::<Renamed>::new(driver, NoAdmissions);
+match store.begin().await {
+	Ok(txn) => txn.rollback().await?,
+	Err(StoreError::Claimed { holder, .. }) if holder == Block::OWNER.as_str() => {
+		store.reclaim::<RenamedBlock>().await?;
+	}
+	Err(error) => return Err(error),
+}
+
+store.begin().await?;
+# Ok(())
+# }
+```
+
 ## Events
 
 With the `instrument` feature, `Store::with_trace` records the events of the store on a tightbeam trace.
 
-| Event                 | Label                   | Value              |
-| --------------------- | ----------------------- | ------------------ |
-| `events::WROTE`       | `put`, `swap`, `remove` | the URN of the row |
-| `events::CONFIRMED`   | `confirm`               | the URN of the row |
-| `events::COMMITTED`   | `commit`                | none               |
-| `events::CONFLICTED`  | `commit`                | none               |
-| `events::ROLLED_BACK` | `rollback`              | none               |
-| `events::POISONED`    | the call that failed    | none               |
-| `events::RETRIED`     | `retry`                 | the retry, from 1  |
+| Event                 | Label                   | Value                                               |
+| --------------------- | ----------------------- | --------------------------------------------------- |
+| `events::WROTE`       | `put`, `swap`, `remove` | the URN of the row                                  |
+| `events::CONFIRMED`   | `confirm`               | the URN of the row                                  |
+| `events::CLAIMED`     | `claim`, `reclaim`      | the URN of the claim row, whose row id is the table |
+| `events::COMMITTED`   | `commit`                | none                                                |
+| `events::CONFLICTED`  | `commit`                | none                                                |
+| `events::ROLLED_BACK` | `rollback`              | none                                                |
+| `events::POISONED`    | the call that failed    | none                                                |
+| `events::RETRIED`     | `retry`                 | the retry, from 1                                   |
 
 - A trace that refuses the event of a write or a confirm, as under an injected fault, fails the call with `StoreError::Trace` and poisons the transaction, so no write commits unrecorded.
+- A transaction of claims records `CLAIMED` for each claim that its commit made visible, after the commit, and no other event. A claim that rolls back records nothing, and a trace that refuses `CLAIMED` changes no answer. The counts of the work of an application hold its own transactions alone.
 - A trace that refuses a retry event answers `StoreError::Trace`, and the work does not run again.
 - The events of a commit, a rollback, and a poisoned transaction report what the backend already did. A trace that refuses one changes no answer.
 
@@ -317,7 +455,7 @@ With the `instrument` feature, `Store::with_trace` records the events of the sto
 A backend with its own model and indexes joins the store through `Driver`, which provisions tables and opens transactions, and `DriverTxn`, which reads and writes rows inside one.
 
 - The core builds every `Row`: its `RowKey`, its frame DER, and its `Projection`. A driver stores the bytes as they are and indexes the projection.
-- The core prepares the tables of a store before its first transaction touches them.
+- The core prepares the tables of a store before its first transaction touches them. The tables include the reserved tables of the crate, such as `tightbeam-claims`.
 - `prepare(schema, tables)` provisions `tables` and records `schema.version()`. It answers `Ready` again for the same or other tables of that schema, and `Foreign` for a backend that holds another schema version. The loser of a race to provision answers `DriverError::Aborted`.
 - `DriverTxn` keeps the rules of `OrderedKvTxn` over rows: each call hands the transaction back, a `DriverError` ends it, and the commit refuses a transaction whose relied-on rows moved.
 - The backend issues a `Revision` at each write, own writes included, and two revisions of one row are equal only when the frame bytes are.

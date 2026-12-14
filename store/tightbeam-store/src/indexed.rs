@@ -8,7 +8,7 @@ use crate::driver::{
 	CommitOutcome, ConfirmOutcome, Driver, DriverError, DriverFuture, DriverTxn, InsertOutcome, Prepared,
 	RemoveOutcome, Revision, Row, RowTxnFuture, SwapOutcome,
 };
-use crate::frame_type::FrameType;
+use crate::frame_type::{FrameType, LAYOUT_PARTITION};
 use crate::kv::{Key, KvValue, OrderedKv, OrderedKvTxn, Partition, Stored};
 use crate::row_key::RowKey;
 use crate::schema::Schema;
@@ -20,9 +20,8 @@ const LAYOUT_VERSION: u8 = 1;
 /// The partitions that each index spreads over.
 const SHARDS: u32 = 1;
 
-/// The key of the layout record, in a partition that the reserved prefix
-/// keeps from every application table.
-const LAYOUT: Key = Key::from_static(Partition::from_static("tightbeam-layout"), b"record");
+/// The key of the layout record, in a partition that no table takes.
+const LAYOUT: Key = Key::from_static(Partition::from_static(LAYOUT_PARTITION), b"record");
 
 /// The native port over the ordered key-value backend `K`.
 ///
@@ -32,6 +31,8 @@ const LAYOUT: Key = Key::from_static(Partition::from_static("tightbeam-layout"),
 ///   whose record names another layout or schema version.
 /// - A get of the backend that answers another count of values than keys
 ///   fails with [`DriverError::Failed`].
+/// - A clone reaches the backend of the original, as a second connection to
+///   it does.
 ///
 /// # Examples
 ///
@@ -41,7 +42,7 @@ const LAYOUT: Key = Key::from_static(Partition::from_static("tightbeam-layout"),
 /// let driver = Indexed::from(MemoryKv::default());
 /// assert_eq!(driver.scope(), Scope::Process);
 /// ```
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Indexed<K> {
 	kv: K,
 }

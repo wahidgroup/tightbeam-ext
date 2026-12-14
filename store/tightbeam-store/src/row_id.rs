@@ -3,6 +3,7 @@
 use tightbeam::der::{DecodeValue, EncodeValue, FixedTag, Header, Length, Reader, Tag, Writer};
 
 use crate::error::StoreError;
+use crate::frame_type::{self, FrameType};
 
 /// The longest row id, in bytes.
 pub(crate) const MAX_LEN: usize = 512;
@@ -53,6 +54,13 @@ const HEX: &[u8; 16] = b"0123456789abcdef";
 pub struct RowId(Vec<u8>);
 
 impl RowId {
+	/// The row id that spells the name of `table`, which fits, since a frame
+	/// type holds 1 to 63 bytes.
+	pub(crate) fn of_table(table: FrameType) -> Self {
+		const { assert!(frame_type::MAX_LEN <= MAX_LEN, "a frame type fits in a row id") };
+		Self(table.as_str().as_bytes().to_vec())
+	}
+
 	/// The row id that `text` spells in lowercase hex, two digits per byte.
 	pub(crate) fn from_hex(text: &str) -> Option<Self> {
 		let digits = text.as_bytes();

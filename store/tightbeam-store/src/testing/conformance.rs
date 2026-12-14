@@ -2140,8 +2140,10 @@ mod tests {
 	use tokio::time::{pause, sleep};
 
 	use super::*;
+	use crate::admission::NoAdmissions;
 	use crate::driver::{Driver, DriverFuture, DriverTxn, Prepared, Row, RowTxnFuture};
 	use crate::error::StoreError;
+	use crate::events::{COMMITTED, RETRIED};
 	use crate::indexed::{Indexed, IndexedError};
 	use crate::memory::{MemoryDriver, MemoryKv};
 	use crate::row_key::RowKey;
@@ -3150,9 +3152,10 @@ mod tests {
 		ShortGet,
 		/// As the memory driver, but each remove answers `Stale`.
 		StaleRemove,
-		/// As the memory driver, but the first begin answers
-		/// [`DriverError::Aborted`].
-		AbortsFirstBegin,
+		/// As the memory driver, but the first begin of each pair answers
+		/// [`DriverError::Aborted`]: the first begin of the claims of a store,
+		/// then the first begin of its work.
+		AbortsEveryOtherBegin,
 	}
 
 	/// A memory driver that answers as its [`Skew`] says.
@@ -3161,15 +3164,19 @@ mod tests {
 		inner: MemoryDriver,
 		/// Whether a prepare answered.
 		prepared: AtomicBool,
-		/// Whether a begin answered.
-		begun: AtomicBool,
+		/// The count of begins so far.
+		begins: AtomicU64,
 	}
 
 	impl Askew {
 		/// A fresh memory driver with `skew`.
 		fn new(skew: Skew) -> Self {
-			let (prepared, begun) = (AtomicBool::new(false), AtomicBool::new(false));
-			Self { skew, inner: MemoryDriver::default(), prepared, begun }
+			Self {
+				skew,
+				inner: MemoryDriver::default(),
+				prepared: AtomicBool::new(false),
+				begins: AtomicU64::new(0),
+			}
 		}
 	}
 
@@ -3179,7 +3186,7 @@ mod tests {
 			let skew = self.skew;
 			Box::pin(async move {
 				match (skew, again) {
-					(Skew::ShortGet | Skew::StaleRemove | Skew::AbortsFirstBegin, _) => {
+					(Skew::ShortGet | Skew::StaleRemove | Skew::AbortsEveryOtherBegin, _) => {
 						self.inner.prepare(schema, tables).await
 					}
 					(Skew::BlindPrepare, _) | (Skew::ForgetsRecord, false) => Ok(Prepared::Ready),
@@ -3191,12 +3198,12 @@ mod tests {
 		}
 
 		fn begin(&self) -> DriverFuture<'_, Box<dyn DriverTxn>> {
-			let again = self.begun.swap(true, Ordering::SeqCst);
+			let first_of_pair = self.begins.fetch_add(1, Ordering::SeqCst).is_multiple_of(2);
 			let skew = self.skew;
 			Box::pin(async move {
 				let txn = self.inner.begin().await?;
-				match (skew, again) {
-					(Skew::AbortsFirstBegin, false) => Err(DriverError::aborted("a first begin that lost a race")),
+				match (skew, first_of_pair) {
+					(Skew::AbortsEveryOtherBegin, true) => Err(DriverError::aborted("a begin that lost a race")),
 					(Skew::ShortGet | Skew::StaleRemove, _) => Ok(Skewed::boxed(skew, txn)),
 					_ => Ok(txn),
 				}
@@ -3330,27 +3337,42 @@ mod tests {
 
 	// The store refuses a native get that answers one row fewer than it took
 	// keys with `Batch`, so an absent answer never reads as an absent row.
+	// The first get of a store reads the claim of its table, at its first
+	// begin.
 	tb_scenario! {
 		name: a_short_native_get_is_refused_with_batch,
 		spec: FaultyDriverSpec,
 		environment Bare {
 			exec: |SetupEnv { trace, .. }| async move {
-				let store: Store<Colony> = Store::from(Askew::new(Skew::ShortGet));
-				let mut txn = store.begin().await.map_err(io::Error::other)?;
-				let read = txn.repository::<Leaf>().get(Leaf::north(b"north").id).await;
-				trace.event_with(REFUSED, &[], matches!(read, Err(StoreError::Batch { asked: 1, answered: 0 })))?;
+				let store: Store<Colony> = Store::new(Askew::new(Skew::ShortGet), NoAdmissions);
+				let begun = store.begin().await.err();
+				trace.event_with(REFUSED, &[], matches!(begun, Some(StoreError::Batch { asked: 1, answered: 0 })))?;
 				Ok(())
 			}
 		}
 	}
 
-	// A begin that the backend aborts runs the work again, which commits.
+	tb_assert_spec! {
+		pub AbortedBeginSpec,
+		V(1,0,0): {
+			mode: Accept,
+			assertions: [
+				(REFUSED, exactly!(1), equals!(true)),
+				(RETRIED, exactly!(1)),
+				(COMMITTED, exactly!(1))
+			]
+		}
+	}
+
+	// A begin that the backend aborts runs again, at the claims and at the
+	// work, which commits. The retry of the work alone records its event.
 	tb_scenario! {
 		name: an_aborted_begin_retries,
-		spec: FaultyDriverSpec,
+		spec: AbortedBeginSpec,
 		environment Bare {
 			exec: |SetupEnv { trace, .. }| async move {
-				let store: Store<Colony> = Store::from(Askew::new(Skew::AbortsFirstBegin));
+				let driver = Askew::new(Skew::AbortsEveryOtherBegin);
+				let store: Store<Colony> = Store::new(driver, NoAdmissions).with_trace(trace.share());
 				let leaf = &Leaf::north(b"north");
 				let put = store.retry(|txn| Box::pin(async move { txn.repository::<Leaf>().put(leaf).await })).await;
 				trace.event_with(REFUSED, &[], put.is_ok())?;
@@ -3366,7 +3388,7 @@ mod tests {
 		spec: FaultyDriverSpec,
 		environment Bare {
 			exec: |SetupEnv { trace, .. }| async move {
-				let store: Store<Colony> = Store::from(Askew::new(Skew::StaleRemove));
+				let store: Store<Colony> = Store::new(Askew::new(Skew::StaleRemove), NoAdmissions);
 				let mut txn = store.begin().await.map_err(io::Error::other)?;
 				let removed = txn.repository::<Leaf>().remove(Leaf::north(b"north").id).await;
 				trace.event_with(REFUSED, &[], matches!(removed, Err(StoreError::Conflict(_))))?;

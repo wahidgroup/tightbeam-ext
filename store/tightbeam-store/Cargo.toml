@@ -21,6 +21,7 @@ instrument = ["tightbeam-rs/instrument"]
 testing = ["tokio/macros", "tokio/rt", "tokio/time"]
 
 [dependencies]
+der = { workspace = true, features = ["alloc", "derive"] }
 tightbeam-store-derive = { version = "0.1.0", path = "../tightbeam-store-derive" }
 tightbeam-rs = { workspace = true, features = ["builder", "digest", "std", "transport"] }
 tokio = { workspace = true, features = ["sync"] }
