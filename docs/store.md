@@ -282,7 +282,9 @@ With the `instrument` feature, `Store::with_trace` records the events of the sto
 | `events::POISONED`    | the call that failed    | none               |
 | `events::RETRIED`     | `retry`                 | the retry, from 1  |
 
-- A trace that refuses an event, as under an injected fault, fails the call with `StoreError::Trace` and poisons the transaction.
+- A trace that refuses the event of a write or a confirm, as under an injected fault, fails the call with `StoreError::Trace` and poisons the transaction, so no write commits unrecorded.
+- A trace that refuses a retry event answers `StoreError::Trace`, and the work does not run again.
+- The events of a commit, a rollback, and a poisoned transaction report what the backend already did. A trace that refuses one changes no answer.
 
 ## The metadata schema
 

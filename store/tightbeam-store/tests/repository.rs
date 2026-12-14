@@ -711,7 +711,9 @@ scenarios! {
 	own_writes_confirm_as_their_guards_hold => (own_writes, OwnWritesSpec),
 	a_transaction_reads_its_own_writes => (own_reads, OwnReadsSpec),
 	a_write_the_trace_refuses_poisons_the_transaction => (refused_event, RefusedEventSpec, WROTE),
-	a_commit_the_trace_refuses_does_not_retry => (refused_commit, RefusedCommitSpec, COMMITTED),
+	a_commit_the_trace_refuses_still_commits_once => (refused_commit, RefusedCommitSpec, COMMITTED),
+	a_conflict_the_trace_refuses_still_retries => (retried_at_commit, RefusedConflictSpec, CONFLICTED),
+	a_rollback_the_trace_refuses_still_discards => (rolled_back, RefusedRollbackSpec, ROLLED_BACK),
 }
 
 tb_assert_spec! {
@@ -754,8 +756,8 @@ tb_assert_spec! {
 	}
 }
 
-/// Work whose commit event the trace refuses answers `Trace` once, since a
-/// refused event does not retry.
+/// Work whose commit event the trace refuses commits once and answers `Ok`,
+/// since the event reports a commit the backend already settled.
 async fn refused_commit(trace: &TraceCollector) -> Result<bool, StoreError> {
 	let store = colony(trace);
 	let attempts = &AtomicUsize::new(0);
@@ -768,5 +770,31 @@ async fn refused_commit(trace: &TraceCollector) -> Result<bool, StoreError> {
 		})
 		.await;
 
-	Ok(matches!(committed, Err(StoreError::Trace(_))) && attempts.load(Ordering::SeqCst) == 1)
+	let mut txn = store.begin().await?;
+	let read = txn.repository::<Leaf>().get(north()).await?;
+	Ok(committed.is_ok() && attempts.load(Ordering::SeqCst) == 1 && read == Some(leaf("north")))
+}
+
+tb_assert_spec! {
+	pub RefusedConflictSpec,
+	V(1,0,0): {
+		mode: Accept,
+		assertions: [
+			(HELD, exactly!(1), equals!(true)),
+			(RETRIED, exactly!(1)),
+			(CONFLICTED, exactly!(0))
+		]
+	}
+}
+
+tb_assert_spec! {
+	pub RefusedRollbackSpec,
+	V(1,0,0): {
+		mode: Accept,
+		assertions: [
+			(HELD, exactly!(1), equals!(true)),
+			(ROLLED_BACK, exactly!(0)),
+			(COMMITTED, exactly!(0))
+		]
+	}
 }

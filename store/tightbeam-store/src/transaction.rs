@@ -87,7 +87,6 @@ impl<C: Catalog> Transaction<'_, C> {
 	/// - [`StoreError::Conflict`] -- a competing commit moved a row that this transaction relied on.
 	/// - [`StoreError::Poisoned`] -- an earlier call failed or was dropped.
 	/// - [`StoreError::Driver`] -- the backend failed, so whether the writes are visible is unknown.
-	/// - [`StoreError::Trace`] -- the trace refused the commit event.
 	pub async fn commit(self) -> Result<(), StoreError> {
 		self.unit.commit().await
 	}
@@ -97,7 +96,6 @@ impl<C: Catalog> Transaction<'_, C> {
 	/// # Errors
 	///
 	/// - [`StoreError::Driver`] -- the backend failed. The drop of its transaction still discards the writes.
-	/// - [`StoreError::Trace`] -- the trace refused the rollback event.
 	pub async fn rollback(self) -> Result<(), StoreError> {
 		self.unit.rollback().await
 	}
@@ -385,7 +383,9 @@ impl Unit {
 			CommitOutcome::Conflicted(_) => Event::Conflicted,
 		};
 
-		self.audit.record(event).map_err(StoreError::Trace)?;
+		// The event reports a commit the backend already settled, so a trace
+		// that refuses it changes no answer.
+		let _ = self.audit.record(event);
 		committed.settled()
 	}
 
@@ -399,7 +399,10 @@ impl Unit {
 			txn.rollback().await?;
 		}
 
-		self.audit.record(Event::RolledBack).map_err(StoreError::Trace)
+		// The event reports a rollback that already happened, so a trace that
+		// refuses it changes no answer.
+		let _ = self.audit.record(Event::RolledBack);
+		Ok(())
 	}
 }
 

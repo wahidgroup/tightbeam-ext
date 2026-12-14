@@ -146,6 +146,7 @@ impl<C: Catalog> Store<C> {
 	///
 	/// - The error of the last attempt of `work`.
 	/// - The errors of [`begin`](Self::begin) and [`Transaction::commit`].
+	/// - [`StoreError::Trace`] -- the trace refused a retry event, so the work did not run again.
 	///
 	/// # Examples
 	///
